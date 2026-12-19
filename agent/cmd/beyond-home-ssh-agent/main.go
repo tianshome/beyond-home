@@ -20,13 +20,22 @@ var version = "dev"
 
 func main() {
 	forceLinkSubcmd := false
-	if len(os.Args) > 1 && os.Args[1] == "link" {
-		forceLinkSubcmd = true
-		os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+	forceAuthPrincipalsSubcmd := false
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "link":
+			forceLinkSubcmd = true
+			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+		case "authorized-principals":
+			forceAuthPrincipalsSubcmd = true
+			os.Args = append([]string{os.Args[0]}, os.Args[2:]...)
+		}
 	}
 
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	linkMode := flag.Bool("link", false, "Interactively link this SSH agent with the IdP in a browser")
+	authPrincipalsMode := flag.Bool("authorized-principals", false, "Print OpenSSH AuthorizedPrincipalsCommand line for a linked agent and target user")
+	agentID := flag.String("agent-id", "", "Linked SSH agent ID (used with -authorized-principals)")
 	writeEnvPath := flag.String("write-env", "", "Write linked agent credentials to this env file (mode 0600)")
 	listenAddr := flag.String("listen", gateway.DefaultListenAddr, "TCP address to listen on")
 	upstreamAddr := flag.String("upstream", gateway.DefaultUpstreamAddr, "Local OpenSSH sshd address")
@@ -42,6 +51,13 @@ func main() {
 
 	if *showVersion {
 		fmt.Printf("beyond-home-ssh-agent %s\n", version)
+		return
+	}
+
+	if forceAuthPrincipalsSubcmd || *authPrincipalsMode {
+		if principal, err := linking.FormatScopedPrincipal(*agentID, flag.Arg(0)); err == nil {
+			fmt.Println(principal)
+		}
 		return
 	}
 
@@ -62,7 +78,7 @@ func main() {
 			logger.Fatalf("agent linking failed: %v", err)
 		}
 		if envTarget := strings.TrimSpace(*writeEnvPath); envTarget != "" {
-			if err := linking.WriteEnvFile(envTarget, res.AgentID, *idpURL, res.Token); err != nil {
+			if err := linking.WriteEnvFile(envTarget, res.AgentID, *idpURL, res.Token, res.AllowedUsers...); err != nil {
 				logger.Fatalf("failed to write env file: %v", err)
 			}
 			logger.Printf("wrote linked credentials to %s (mode 0600)", envTarget)

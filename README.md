@@ -14,7 +14,7 @@ Pre-built static Linux binaries (`amd64`, `arm64`, `armv7`, `riscv64`) and `SHA2
 
 ### Install & link interactively (recommended — zero shared tokens)
 
-Run the installer without a token; it downloads `beyond-home-ssh-agent`, prints an ANSI QR code and browser link (`https://<idp>/ssh/link/XXXX-XXXX`), lets you choose **Only me** or any identity group you belong to, and writes a unique per-agent token to `/etc/beyond-home-ssh-agent/agent.env` (`0600`) along with isolated `bh-agent.<agentId>.<user>` OpenSSH principal entries:
+Run the installer without a token; it downloads `beyond-home-ssh-agent`, auto-detects local login accounts on the host, prints an ANSI QR code and browser link (`https://<idp>/ssh/link/XXXX-XXXX`), lets you choose **Only me** or any identity group you belong to, and writes a unique per-agent token to `/etc/beyond-home-ssh-agent/agent.env` (`0600`) along with isolated `bh-agent.<agentId>.<user>` OpenSSH principal lookup (`AuthorizedPrincipalsCommand` plus `auth_principals/*`). Linked agents enforce `/account` allowed OS users dynamically without restarting the daemon.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | \
@@ -65,7 +65,7 @@ curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/
     --upstream 127.0.0.1:22 \
     --router-name my-host \
     --allowed-users root,ubuntu \
-    --version v0.3.0
+    --version v0.3.1
 ```
 
 Useful flags:

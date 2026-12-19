@@ -40,7 +40,13 @@ fi
 LISTEN_ADDR="${SSH_AGENT_LISTEN:-$DEFAULT_LISTEN}"
 UPSTREAM_ADDR="${SSH_AGENT_UPSTREAM:-$DEFAULT_UPSTREAM}"
 ROUTER_NAME="${SSH_AGENT_ROUTER_NAME:-}"
-ALLOWED_USERS="${SSH_AGENT_ALLOWED_USERS:-$DEFAULT_ALLOWED_USERS}"
+EXPLICIT_ALLOWED_USERS=0
+if [ -n "${SSH_AGENT_ALLOWED_USERS:-}" ]; then
+  EXPLICIT_ALLOWED_USERS=1
+  ALLOWED_USERS="$SSH_AGENT_ALLOWED_USERS"
+else
+  ALLOWED_USERS=""
+fi
 HOST_KEYS="${SSH_AGENT_HOST_KEYS:-}"
 VERSION="${SSH_AGENT_VERSION:-latest}"
 REPO="${SSH_AGENT_REPO:-$DEFAULT_REPO}"
@@ -91,7 +97,7 @@ Options:
   --listen <addr>          Gateway TCP listen address (default: :2222; env: SSH_AGENT_LISTEN)
   --upstream <addr>        Local OpenSSH sshd address (default: 127.0.0.1:22; env: SSH_AGENT_UPSTREAM)
   --router-name <name>     Host label shown on approval page (default: hostname; alias: --name)
-  --allowed-users <csv>    Permitted login accounts (default: root,ubuntu; env: SSH_AGENT_ALLOWED_USERS)
+  --allowed-users <csv>    Permitted login accounts (default: auto-detected local login users; env: SSH_AGENT_ALLOWED_USERS)
   --host-keys <csv>        Override SSH host private key paths (env: SSH_AGENT_HOST_KEYS)
   --version <tag|latest>   Release tag to install (default: latest; env: SSH_AGENT_VERSION)
   --repo <owner/repo>      GitHub repository (default: tianshome/beyond-home; env: SSH_AGENT_REPO)
@@ -171,6 +177,7 @@ while [ "$#" -gt 0 ]; do
     --allowed-users)
       require_arg "$@"
       ALLOWED_USERS="$2"
+      EXPLICIT_ALLOWED_USERS=1
       shift 2
       ;;
     --host-keys)
@@ -484,6 +491,20 @@ do_uninstall() {
       log "No OpenSSH User CA files found to purge."
     fi
   elif $SUDO test -f "$SSH_CA_DROPIN_PATH"; then
+    if $SUDO grep -Eq '^[[:space:]]*AuthorizedPrincipalsCommand(User)?[[:space:]]' "$SSH_CA_DROPIN_PATH" 2>/dev/null; then
+      local sshd_bin
+      sshd_bin="$(find_sshd_bin)"
+      $SUDO cp -a "$SSH_CA_DROPIN_PATH" "$TMP_DIR/45-beyond-home-ca.conf.prev"
+      $SUDO grep -Ev '^[[:space:]]*AuthorizedPrincipalsCommand(User)?[[:space:]]' "$SSH_CA_DROPIN_PATH" > "$TMP_DIR/45-beyond-home-ca.conf.clean" || true
+      $SUDO install -m 0644 -o root -g root "$TMP_DIR/45-beyond-home-ca.conf.clean" "$SSH_CA_DROPIN_PATH"
+      if [ -n "$sshd_bin" ] && ! $SUDO "$sshd_bin" -t >/dev/null 2>&1; then
+        $SUDO cp -a "$TMP_DIR/45-beyond-home-ca.conf.prev" "$SSH_CA_DROPIN_PATH"
+        warn "Restored ${SSH_CA_DROPIN_PATH} because sshd -t failed after removing AuthorizedPrincipalsCommand."
+      else
+        reload_sshd
+        log "Removed AuthorizedPrincipalsCommand from ${SSH_CA_DROPIN_PATH}"
+      fi
+    fi
     log "Note: port-22 sshd User CA config (${SSH_CA_DROPIN_PATH}) was preserved. Re-run with --purge to remove it too."
   fi
 
@@ -577,6 +598,82 @@ resolve_existing_or_explicit_token() {
   trim_value "$tok"
 }
 
+merge_csv_users() {
+  local max_count=32
+  local seen=","
+  local out=""
+  local count=0
+  local arg raw u
+  local IFS_SAVED="$IFS"
+  for arg in "$@"; do
+    IFS=','
+    for raw in $arg; do
+      u="$(trim_value "$raw")"
+      [ -n "$u" ] || continue
+      [ "$u" = "*" ] && continue
+      if ! printf '%s' "$u" | grep -Eq '^[a-zA-Z0-9._-]{1,32}$'; then
+        continue
+      fi
+      case "$seen" in
+        *",${u},"*) continue ;;
+      esac
+      seen="${seen}${u},"
+      if [ -n "$out" ]; then
+        out="${out},${u}"
+      else
+        out="$u"
+      fi
+      count=$((count + 1))
+      if [ "$count" -ge "$max_count" ]; then
+        IFS="$IFS_SAVED"
+        printf '%s' "$out"
+        return 0
+      fi
+    done
+    IFS="$IFS_SAVED"
+  done
+  IFS="$IFS_SAVED"
+  printf '%s' "$out"
+}
+
+detect_local_login_users() {
+  local candidates="root"
+  if [ -n "${SUDO_USER:-}" ]; then
+    candidates="${candidates},${SUDO_USER}"
+  fi
+
+  local passwd_data=""
+  if command -v getent >/dev/null 2>&1; then
+    passwd_data="$(getent passwd 2>/dev/null || true)"
+  fi
+  if [ -z "$passwd_data" ] && [ -r /etc/passwd ]; then
+    passwd_data="$(cat /etc/passwd 2>/dev/null || true)"
+  fi
+
+  if [ -n "$passwd_data" ]; then
+    local ubuntu_line
+    ubuntu_line="$(printf '%s\n' "$passwd_data" | awk -F: '$1 == "ubuntu" {print $1; exit}')"
+    if [ -n "$ubuntu_line" ]; then
+      candidates="${candidates},ubuntu"
+    fi
+    local human_users
+    human_users="$(printf '%s\n' "$passwd_data" | awk -F: '($3 + 0) >= 1000 && ($3 + 0) < 65534 && $7 !~ /(nologin|false|sync|halt|shutdown)$/ {print $1}' | paste -sd, - 2>/dev/null || true)"
+    if [ -n "$human_users" ]; then
+      candidates="${candidates},${human_users}"
+    fi
+  fi
+
+  local merged
+  merged="$(merge_csv_users "$candidates")"
+  # Cap auto-detected link prefill list to 16 entries for /api/ssh/agent/link/start
+  local capped=""
+  capped="$(printf '%s' "$merged" | awk -F, '{out=""; n=(NF<16?NF:16); for(i=1;i<=n;i++){if($i!=""){out=(out==""?$i:out","$i)}} print out}')"
+  if [ -z "$capped" ]; then
+    capped="$DEFAULT_ALLOWED_USERS"
+  fi
+  printf '%s' "$capped"
+}
+
 setup_ssh_ca() {
   local sshd_bin
   sshd_bin="$(find_sshd_bin)"
@@ -606,25 +703,34 @@ setup_ssh_ca() {
     die "/etc/ssh/sshd_config does not contain 'Include /etc/ssh/sshd_config.d/*.conf'. Configure it manually or re-run with --no-ssh-ca."
   fi
 
-  if $SUDO grep -iEn '^[[:space:]]*(TrustedUserCAKeys|AuthorizedPrincipalsFile)[[:space:]]' /etc/ssh/sshd_config >/dev/null 2>&1; then
-    die "/etc/ssh/sshd_config already defines TrustedUserCAKeys or AuthorizedPrincipalsFile. Resolve manually or re-run with --no-ssh-ca."
+  if $SUDO grep -iEn '^[[:space:]]*(TrustedUserCAKeys|AuthorizedPrincipalsFile|AuthorizedPrincipalsCommand)[[:space:]]' /etc/ssh/sshd_config >/dev/null 2>&1; then
+    die "/etc/ssh/sshd_config already defines TrustedUserCAKeys, AuthorizedPrincipalsFile, or AuthorizedPrincipalsCommand. Resolve manually or re-run with --no-ssh-ca."
   fi
 
   local other_conf
   while IFS= read -r other_conf; do
     [ -n "$other_conf" ] || continue
     [ "$other_conf" = "$SSH_CA_DROPIN_PATH" ] && continue
-    if $SUDO grep -iEn '^[[:space:]]*(TrustedUserCAKeys|AuthorizedPrincipalsFile)[[:space:]]' "$other_conf" >/dev/null 2>&1; then
-      die "Conflicting TrustedUserCAKeys or AuthorizedPrincipalsFile in ${other_conf}. Resolve manually or re-run with --no-ssh-ca."
+    if $SUDO grep -iEn '^[[:space:]]*(TrustedUserCAKeys|AuthorizedPrincipalsFile|AuthorizedPrincipalsCommand)[[:space:]]' "$other_conf" >/dev/null 2>&1; then
+      die "Conflicting TrustedUserCAKeys, AuthorizedPrincipalsFile, or AuthorizedPrincipalsCommand in ${other_conf}. Resolve manually or re-run with --no-ssh-ca."
     fi
   done < <($SUDO find /etc/ssh/sshd_config.d -maxdepth 1 -type f -name '*.conf' 2>/dev/null || true)
 
   $SUDO install -m 0644 -o root -g root "$ca_tmp" "$SSH_CA_PUBKEY_DEST"
   $SUDO install -d -m 0755 -o root -g root "$SSH_CA_PRINCIPALS_DIR"
 
+  local principal_users=""
+  if [ -n "$AGENT_ID" ]; then
+    principal_users="$(merge_csv_users "$ALLOWED_USERS" "$DETECTED_LOCAL_USERS")"
+  elif [ "$ALLOWED_USERS" = "*" ]; then
+    principal_users="$DETECTED_LOCAL_USERS"
+  else
+    principal_users="$ALLOWED_USERS"
+  fi
+
   local IFS_SAVED="$IFS"
   IFS=','
-  for raw_user in $ALLOWED_USERS; do
+  for raw_user in $principal_users; do
     local u
     u="$(trim_value "$raw_user")"
     [ -n "$u" ] || continue
@@ -677,7 +783,7 @@ setup_ssh_ca() {
   fi
 
   $SUDO install -d -m 0755 -o root -g root /etc/ssh/sshd_config.d
-  cat <<'EOF' > "$TMP_DIR/45-beyond-home-ca.conf"
+  cat <<'EOF' > "$TMP_DIR/45-beyond-home-ca.conf.base"
 # Managed by beyond-home scripts/install.sh — preserves existing authorized_keys.
 # Do NOT set PubkeyAcceptedKeyTypes / PubkeyAcceptedAlgorithms here so legacy
 # authorized_keys continue to work.
@@ -685,15 +791,36 @@ PubkeyAuthentication yes
 TrustedUserCAKeys /etc/ssh/beyond_home_user_ca.pub
 AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u
 EOF
-  $SUDO install -m 0644 -o root -g root "$TMP_DIR/45-beyond-home-ca.conf" "$SSH_CA_DROPIN_PATH"
 
-  if ! $SUDO "$sshd_bin" -t >/dev/null 2>&1; then
-    if [ "$had_prev_dropin" -eq 1 ]; then
-      $SUDO cp -a "$TMP_DIR/45-beyond-home-ca.conf.prev" "$SSH_CA_DROPIN_PATH"
-    else
-      $SUDO rm -f "$SSH_CA_DROPIN_PATH"
+  local used_principals_cmd=0
+  if [ -n "$AGENT_ID" ] && [[ "$AGENT_ID" =~ ^[a-z0-9]+$ ]] && [[ "$BIN_PATH" != *[[:space:]]* ]]; then
+    local cmd_user="root"
+    if id -u nobody >/dev/null 2>&1; then
+      cmd_user="nobody"
     fi
-    die "sshd -t failed after writing ${SSH_CA_DROPIN_PATH}; rolled back without reloading sshd."
+    cat "$TMP_DIR/45-beyond-home-ca.conf.base" > "$TMP_DIR/45-beyond-home-ca.conf"
+    cat <<EOF >> "$TMP_DIR/45-beyond-home-ca.conf"
+AuthorizedPrincipalsCommand ${BIN_PATH} -authorized-principals -agent-id ${AGENT_ID} %u
+AuthorizedPrincipalsCommandUser ${cmd_user}
+EOF
+    $SUDO install -m 0644 -o root -g root "$TMP_DIR/45-beyond-home-ca.conf" "$SSH_CA_DROPIN_PATH"
+    if $SUDO "$sshd_bin" -t >/dev/null 2>&1; then
+      used_principals_cmd=1
+    else
+      warn "sshd -t rejected AuthorizedPrincipalsCommand with ${BIN_PATH}; falling back to static AuthorizedPrincipalsFile."
+    fi
+  fi
+
+  if [ "$used_principals_cmd" -eq 0 ]; then
+    $SUDO install -m 0644 -o root -g root "$TMP_DIR/45-beyond-home-ca.conf.base" "$SSH_CA_DROPIN_PATH"
+    if ! $SUDO "$sshd_bin" -t >/dev/null 2>&1; then
+      if [ "$had_prev_dropin" -eq 1 ]; then
+        $SUDO cp -a "$TMP_DIR/45-beyond-home-ca.conf.prev" "$SSH_CA_DROPIN_PATH"
+      else
+        $SUDO rm -f "$SSH_CA_DROPIN_PATH"
+      fi
+      die "sshd -t failed after writing ${SSH_CA_DROPIN_PATH}; rolled back without reloading sshd."
+    fi
   fi
 
   reload_sshd
@@ -790,10 +917,15 @@ acquire_binary() {
 write_agent_env() {
   local token="$1"
   local agent_id="${2:-}"
+  local allowed_csv="${3:-}"
   $SUDO install -d -m 0700 -o root -g root "$ENV_DIR"
   $SUDO install -m 0600 -o root -g root /dev/null "${ENV_FILE}.tmp.$$"
   if [ -n "$agent_id" ]; then
-    printf 'SSH_AGENT_ID=%s\nSSH_AGENT_IDP_URL=%s\nSSH_AGENT_TOKEN=%s\n' "$agent_id" "$IDP_URL" "$token" | $SUDO tee "${ENV_FILE}.tmp.$$" >/dev/null
+    if [ -n "$allowed_csv" ]; then
+      printf 'SSH_AGENT_ID=%s\nSSH_AGENT_IDP_URL=%s\nSSH_AGENT_TOKEN=%s\nSSH_AGENT_ALLOWED_USERS=%s\n' "$agent_id" "$IDP_URL" "$token" "$allowed_csv" | $SUDO tee "${ENV_FILE}.tmp.$$" >/dev/null
+    else
+      printf 'SSH_AGENT_ID=%s\nSSH_AGENT_IDP_URL=%s\nSSH_AGENT_TOKEN=%s\n' "$agent_id" "$IDP_URL" "$token" | $SUDO tee "${ENV_FILE}.tmp.$$" >/dev/null
+    fi
   else
     printf 'SSH_AGENT_IDP_URL=%s\nSSH_AGENT_TOKEN=%s\n' "$IDP_URL" "$token" | $SUDO tee "${ENV_FILE}.tmp.$$" >/dev/null
   fi
@@ -805,7 +937,11 @@ write_agent_env() {
 
 write_systemd_unit() {
   local unit_tmp="$TMP_DIR/${SERVICE_NAME}.service"
-  local allowed_line="  -allowed-users ${ALLOWED_USERS}"
+  local daemon_allowed_users="$ALLOWED_USERS"
+  if [ -n "$AGENT_ID" ] && [ "$EXPLICIT_ALLOWED_USERS" -eq 0 ]; then
+    daemon_allowed_users="*"
+  fi
+  local allowed_line="  -allowed-users \"${daemon_allowed_users}\""
   if [ -n "$HOST_KEYS" ]; then
     allowed_line="${allowed_line} \\"
   fi
@@ -891,6 +1027,15 @@ verify_service() {
 record_authorized_keys_pre
 RESOLVED_ARCH="$(detect_arch)"
 IDP_URL="$(resolve_idp_url)"
+DETECTED_LOCAL_USERS="$(detect_local_login_users)"
+SAVED_ENV_USERS="$(read_env_var "SSH_AGENT_ALLOWED_USERS")"
+if [ "$EXPLICIT_ALLOWED_USERS" -eq 0 ]; then
+  if [ -n "$SAVED_ENV_USERS" ]; then
+    ALLOWED_USERS="$(merge_csv_users "$SAVED_ENV_USERS" "$DETECTED_LOCAL_USERS")"
+  else
+    ALLOWED_USERS="$DETECTED_LOCAL_USERS"
+  fi
+fi
 acquire_binary "$RESOLVED_ARCH"
 
 AGENT_ID=""
@@ -903,7 +1048,7 @@ if [ "$FORCE_LINK" -eq 0 ] && [ -n "$RESOLVED_TOKEN" ]; then
   if [ "$HAS_NON_INTERACTIVE_TOKEN" -eq 0 ]; then
     AGENT_ID="$(read_env_var "SSH_AGENT_ID")"
   fi
-  write_agent_env "$RESOLVED_TOKEN" "$AGENT_ID"
+  write_agent_env "$RESOLVED_TOKEN" "$AGENT_ID" "$ALLOWED_USERS"
 else
   log "Starting interactive browser linking against ${IDP_URL}..."
   $SUDO "$TMP_DIR/beyond-home-ssh-agent" -link \
@@ -913,18 +1058,22 @@ else
     -write-env "$ENV_FILE"
   AGENT_ID="$(read_env_var "SSH_AGENT_ID")"
   [ -n "$AGENT_ID" ] || die "Interactive linking did not record SSH_AGENT_ID in ${ENV_FILE}."
-fi
-
-if [ "$NO_SSH_CA" -eq 0 ]; then
-  setup_ssh_ca
-else
-  log "Skipping OpenSSH sshd User CA configuration (--no-ssh-ca)."
+  LINKED_USERS="$(read_env_var "SSH_AGENT_ALLOWED_USERS")"
+  if [ -n "$LINKED_USERS" ] && [ "$EXPLICIT_ALLOWED_USERS" -eq 0 ]; then
+    ALLOWED_USERS="$LINKED_USERS"
+  fi
 fi
 
 $SUDO install -d -m 0755 -o root -g root "$(dirname "$BIN_PATH")"
 $SUDO install -m 0755 -o root -g root "$TMP_DIR/beyond-home-ssh-agent" "${BIN_PATH}.tmp.$$"
 $SUDO mv -f "${BIN_PATH}.tmp.$$" "$BIN_PATH"
 log "Installed binary to ${BIN_PATH} (linux/${RESOLVED_ARCH})."
+
+if [ "$NO_SSH_CA" -eq 0 ]; then
+  setup_ssh_ca
+else
+  log "Skipping OpenSSH sshd User CA configuration (--no-ssh-ca)."
+fi
 
 write_systemd_unit
 

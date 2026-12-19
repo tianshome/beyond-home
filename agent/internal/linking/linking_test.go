@@ -94,7 +94,7 @@ func TestRunLinkAndWriteEnvFile(t *testing.T) {
 
 	dir := filepath.Join(t.TempDir(), "etc-agent")
 	envPath := filepath.Join(dir, "agent.env")
-	if err := WriteEnvFile(envPath, res.AgentID, srv.URL, res.Token); err != nil {
+	if err := WriteEnvFile(envPath, res.AgentID, srv.URL, res.Token, append(res.AllowedUsers, "jacob", "jacob", "bad user!")...); err != nil {
 		t.Fatalf("WriteEnvFile failed: %v", err)
 	}
 	dirInfo, err := os.Stat(dir)
@@ -118,7 +118,8 @@ func TestRunLinkAndWriteEnvFile(t *testing.T) {
 	text := string(raw)
 	if !strings.Contains(text, "SSH_AGENT_ID=abcdefgh23456789\n") ||
 		!strings.Contains(text, "SSH_AGENT_IDP_URL="+srv.URL+"\n") ||
-		!strings.Contains(text, "SSH_AGENT_TOKEN=bha_test_token_value\n") {
+		!strings.Contains(text, "SSH_AGENT_TOKEN=bha_test_token_value\n") ||
+		!strings.Contains(text, "SSH_AGENT_ALLOWED_USERS=root,ubuntu,jacob\n") {
 		t.Fatalf("unexpected env file contents:\n%s", text)
 	}
 	if got := ParseTokenFile(text); got != "bha_test_token_value" {
@@ -172,5 +173,29 @@ func TestParseTokenFile(t *testing.T) {
 	envContent := "# comment\nSSH_AGENT_ID=abcdefgh23456789\nSSH_AGENT_TOKEN=bha_env_tok\n"
 	if got := ParseTokenFile(envContent); got != "bha_env_tok" {
 		t.Fatalf("env token parse failed: %q", got)
+	}
+}
+
+func TestFormatScopedPrincipal(t *testing.T) {
+	got, err := FormatScopedPrincipal("rv6w2c94pps5xdz3", "jacob")
+	if err != nil {
+		t.Fatalf("FormatScopedPrincipal unexpected error: %v", err)
+	}
+	if got != "bh-agent.rv6w2c94pps5xdz3.jacob" {
+		t.Fatalf("got %q, want bh-agent.rv6w2c94pps5xdz3.jacob", got)
+	}
+	for _, tc := range []struct {
+		id   string
+		user string
+	}{
+		{"", "jacob"},
+		{"bad!", "jacob"},
+		{"rv6w2c94pps5xdz3", ""},
+		{"rv6w2c94pps5xdz3", "../etc/passwd"},
+		{"rv6w2c94pps5xdz3", "bad user"},
+	} {
+		if _, err := FormatScopedPrincipal(tc.id, tc.user); err == nil {
+			t.Fatalf("expected error for id=%q user=%q", tc.id, tc.user)
+		}
 	}
 }

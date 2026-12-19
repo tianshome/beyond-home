@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -213,6 +214,9 @@ type mockIdP struct {
 	approveCh      chan struct{}
 	waitStartedCh  chan struct{}
 	waitCanceledCh chan struct{}
+	rejectUser     string
+	rejectStatus   int
+	rejectError    string
 }
 
 func startMockIdP(t *testing.T, caSigner ssh.Signer, token string, opts ...func(*mockIdP)) *mockIdP {
@@ -247,6 +251,16 @@ func startMockIdP(t *testing.T, caSigner ssh.Signer, token string, opts ...func(
 			var req sessionCreateReq
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, `{"error":"bad json"}`, http.StatusBadRequest)
+				return
+			}
+			if m.rejectUser != "" && req.TargetUser == m.rejectUser {
+				status := m.rejectStatus
+				if status == 0 {
+					status = http.StatusForbidden
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_ = json.NewEncoder(w).Encode(sessionCreateResp{Error: m.rejectError})
 				return
 			}
 			code := fmt.Sprintf("TST%d-ABCD", time.Now().UnixNano()%10)
@@ -736,17 +750,158 @@ func TestGatewayPTYCtrlCCancelsWait(t *testing.T) {
 
 func TestGatewayRejectsDisallowedUserAtHandshake(t *testing.T) {
 	addr, idp, _ := startTestGateway(t)
+	idpURL, err := url.Parse(idp.srv.URL)
+	if err != nil {
+		t.Fatalf("parse idp URL: %v", err)
+	}
 
-	_, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+	var banner string
+	_, err = ssh.Dial("tcp", addr, &ssh.ClientConfig{
 		User:            "postgres",
 		Auth:            []ssh.AuthMethod{ssh.Password("secret")},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         3 * time.Second,
+		BannerCallback: func(msg string) error {
+			banner = msg
+			return nil
+		},
+		Timeout: 3 * time.Second,
 	})
 	if err == nil {
 		t.Fatalf("expected disallowed user postgres to be rejected at handshake")
 	}
+	if !strings.Contains(banner, idpURL.Host) {
+		t.Fatalf("expected rejection banner to contain IdP host %q, got %q", idpURL.Host, banner)
+	}
+	if strings.Contains(banner, "auth.example.org") {
+		t.Fatalf("rejection banner must not hardcode auth.example.org, got %q", banner)
+	}
 	if got := idp.createCount.Load(); got != 0 {
 		t.Fatalf("expected 0 /api/ssh/agent/session calls for disallowed user, got %d", got)
 	}
+}
+
+func TestGatewayWildcardAllowedUsersAndIdpForbiddenMessage(t *testing.T) {
+	tmpDir := t.TempDir()
+	hostKeyPath, _, hostSigner := writeTempEd25519Key(t, tmpDir, "ssh_host_ed25519_key")
+	_, _, caSigner := writeTempEd25519Key(t, tmpDir, "ca_ed25519")
+
+	upstreamAddr, _ := startMockSSHD(t, hostSigner, caSigner.PublicKey())
+	const testToken = "test-wildcard-bearer-token-1234567890"
+	const forbiddenMsg = `Account "postgres" is not allowed on this linked SSH agent.`
+	idp := startMockIdP(t, caSigner, testToken, func(m *mockIdP) {
+		m.rejectUser = "postgres"
+		m.rejectStatus = http.StatusForbidden
+		m.rejectError = forbiddenMsg
+	})
+	idpURL, err := url.Parse(idp.srv.URL)
+	if err != nil {
+		t.Fatalf("parse idp URL: %v", err)
+	}
+
+	gw, err := New(Config{
+		ListenAddr:      "127.0.0.1:0",
+		UpstreamAddr:    upstreamAddr,
+		IdpBaseURL:      idp.srv.URL,
+		RouterName:      "test-router",
+		AgentToken:      testToken,
+		AllowedUsers:    []string{"*"},
+		HostKeyPaths:    []string{hostKeyPath},
+		PerPrefixPerMin: 20,
+		PollWaitMs:      2000,
+		Logger:          log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+	})
+	go func() {
+		_ = gw.Serve(ctx, ln)
+	}()
+	addr := ln.Addr().String()
+	_, port, _ := net.SplitHostPort(addr)
+
+	t.Run("alternative_user_allowed", func(t *testing.T) {
+		cmd := exec.Command("ssh",
+			"-F", "/dev/null",
+			"-o", "StrictHostKeyChecking=no",
+			"-o", "UserKnownHostsFile=/dev/null",
+			"-o", "LogLevel=ERROR",
+			"-p", port,
+			"jacob@127.0.0.1",
+			"alt-user-ok",
+		)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		cmd.Stdin = strings.NewReader("")
+
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("expected jacob login to succeed, got %v (stderr=%q)", err, stderr.String())
+		}
+		if stdout.String() != "ok:alt-user-ok\n" {
+			t.Fatalf("unexpected stdout: %q", stdout.String())
+		}
+		<-idp.seenURLs
+	})
+
+	t.Run("invalid_username_rejected_at_handshake", func(t *testing.T) {
+		before := idp.createCount.Load()
+		var banner string
+		_, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+			User:            "bad user!",
+			Auth:            []ssh.AuthMethod{ssh.Password("secret")},
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			BannerCallback: func(msg string) error {
+				banner = msg
+				return nil
+			},
+			Timeout: 3 * time.Second,
+		})
+		if err == nil {
+			t.Fatalf("expected invalid username to be rejected at handshake")
+		}
+		if !strings.Contains(banner, idpURL.Host) || strings.Contains(banner, "auth.example.org") {
+			t.Fatalf("unexpected banner %q (want host %q without auth.example.org)", banner, idpURL.Host)
+		}
+		if got := idp.createCount.Load(); got != before {
+			t.Fatalf("expected 0 extra /api/ssh/agent/session calls, got %d", got-before)
+		}
+	})
+
+	t.Run("idp_403_surfaces_error", func(t *testing.T) {
+		cmd := exec.Command("ssh",
+			"-F", "/dev/null",
+			"-o", "StrictHostKeyChecking=no",
+			"-o", "UserKnownHostsFile=/dev/null",
+			"-o", "LogLevel=ERROR",
+			"-p", port,
+			"postgres@127.0.0.1",
+			"should-fail",
+		)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		cmd.Stdin = strings.NewReader("")
+
+		err := cmd.Run()
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok || exitErr.ExitCode() != 1 {
+			t.Fatalf("expected exit code 1, got %v (stderr=%q)", err, stderr.String())
+		}
+		want := fmt.Sprintf("SSH login rejected by %s: %s", idpURL.Host, forbiddenMsg)
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("expected stderr to contain %q, got %q", want, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "auth.example.org") {
+			t.Fatalf("stderr must not hardcode auth.example.org: %q", stderr.String())
+		}
+	})
 }

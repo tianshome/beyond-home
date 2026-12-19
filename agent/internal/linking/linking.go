@@ -21,7 +21,23 @@ import (
 
 const DefaultPollWaitMs = 20000
 
-var agentIDRe = regexp.MustCompile(`^[a-z2-9]{8,32}$`)
+var (
+	agentIDRe  = regexp.MustCompile(`^[a-z2-9]{8,32}$`)
+	usernameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,32}$`)
+)
+
+// FormatScopedPrincipal formats an OpenSSH host-scoped principal for a linked agent.
+func FormatScopedPrincipal(agentID, username string) (string, error) {
+	id := strings.TrimSpace(agentID)
+	user := strings.TrimSpace(username)
+	if !agentIDRe.MatchString(id) {
+		return "", fmt.Errorf("invalid agent id %q", agentID)
+	}
+	if !usernameRe.MatchString(user) {
+		return "", fmt.Errorf("invalid username %q", username)
+	}
+	return "bh-agent." + id + "." + user, nil
+}
 
 // LinkConfig configures RunLink.
 type LinkConfig struct {
@@ -242,9 +258,9 @@ func RunLink(ctx context.Context, cfg LinkConfig) (*LinkResult, error) {
 	}
 }
 
-// WriteEnvFile atomically writes SSH_AGENT_ID, SSH_AGENT_IDP_URL, and SSH_AGENT_TOKEN
-// to path with mode 0600 inside a mode-0700 parent directory.
-func WriteEnvFile(path, agentID, idpURL, token string) error {
+// WriteEnvFile atomically writes SSH_AGENT_ID, SSH_AGENT_IDP_URL, SSH_AGENT_TOKEN,
+// and optional SSH_AGENT_ALLOWED_USERS to path with mode 0600 inside a mode-0700 parent directory.
+func WriteEnvFile(path, agentID, idpURL, token string, allowedUsers ...string) error {
 	cleanPath := strings.TrimSpace(path)
 	if cleanPath == "" {
 		return errors.New("env file path is required")
@@ -284,6 +300,27 @@ func WriteEnvFile(path, agentID, idpURL, token string) error {
 	b.WriteString("SSH_AGENT_TOKEN=")
 	b.WriteString(strings.TrimSpace(token))
 	b.WriteByte('\n')
+
+	if len(allowedUsers) > 0 {
+		seen := make(map[string]struct{}, len(allowedUsers))
+		filtered := make([]string, 0, len(allowedUsers))
+		for _, raw := range allowedUsers {
+			u := strings.TrimSpace(raw)
+			if u == "" || !usernameRe.MatchString(u) {
+				continue
+			}
+			if _, ok := seen[u]; ok {
+				continue
+			}
+			seen[u] = struct{}{}
+			filtered = append(filtered, u)
+		}
+		if len(filtered) > 0 {
+			b.WriteString("SSH_AGENT_ALLOWED_USERS=")
+			b.WriteString(strings.Join(filtered, ","))
+			b.WriteByte('\n')
+		}
+	}
 
 	if _, err := tmp.WriteString(b.String()); err != nil {
 		_ = tmp.Close()

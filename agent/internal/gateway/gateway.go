@@ -13,7 +13,9 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,15 +59,18 @@ type Config struct {
 }
 
 type Gateway struct {
-	cfg          Config
-	allowedUsers map[string]struct{}
-	hostSigners  []ssh.Signer
-	hostPubBlobs [][]byte
-	httpClient   *http.Client
-	logger       *log.Logger
-	authSem      chan struct{}
-	limiter      *prefixLimiter
+	cfg           Config
+	allowedUsers  map[string]struct{}
+	allowAllUsers bool
+	hostSigners   []ssh.Signer
+	hostPubBlobs  [][]byte
+	httpClient    *http.Client
+	logger        *log.Logger
+	authSem       chan struct{}
+	limiter       *prefixLimiter
 }
+
+var validUsernameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,32}$`)
 
 type prefixBucket struct {
 	count   int
@@ -196,13 +201,19 @@ func New(cfg Config) (*Gateway, error) {
 	}
 
 	allowed := make(map[string]struct{}, len(cfg.AllowedUsers))
+	allowAllUsers := false
 	for _, u := range cfg.AllowedUsers {
 		u = strings.TrimSpace(u)
-		if u != "" {
-			allowed[u] = struct{}{}
+		if u == "" {
+			continue
 		}
+		if u == "*" {
+			allowAllUsers = true
+			continue
+		}
+		allowed[u] = struct{}{}
 	}
-	if len(allowed) == 0 {
+	if !allowAllUsers && len(allowed) == 0 {
 		return nil, errors.New("allowed users list must not be empty")
 	}
 
@@ -251,9 +262,10 @@ func New(cfg Config) (*Gateway, error) {
 	}
 
 	return &Gateway{
-		cfg:          cfg,
-		allowedUsers: allowed,
-		hostSigners:  signers,
+		cfg:           cfg,
+		allowedUsers:  allowed,
+		allowAllUsers: allowAllUsers,
+		hostSigners:   signers,
 		hostPubBlobs: pubBlobs,
 		httpClient:   httpClient,
 		logger:       logger,
@@ -382,11 +394,33 @@ func zeroBytes(b []byte) {
 	}
 }
 
+func (g *Gateway) idpDisplayName() string {
+	raw := strings.TrimSpace(g.cfg.IdpBaseURL)
+	if raw == "" {
+		return "IdP"
+	}
+	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return raw
+}
+
+func (g *Gateway) isUserAllowed(targetUser string) bool {
+	if targetUser == "" || !validUsernameRe.MatchString(targetUser) {
+		return false
+	}
+	if g.allowAllUsers {
+		return true
+	}
+	_, ok := g.allowedUsers[targetUser]
+	return ok
+}
+
 func (g *Gateway) checkAllowedUser(conn ssh.ConnMetadata) (*ssh.Permissions, error) {
 	targetUser := conn.User()
-	if _, ok := g.allowedUsers[targetUser]; !ok {
+	if !g.isUserAllowed(targetUser) {
 		return nil, &ssh.BannerError{
-			Message: fmt.Sprintf("Account %q is not permitted via auth.example.org SSH gateway.\n", targetUser),
+			Message: fmt.Sprintf("Account %q is not permitted via %s SSH gateway.\n", targetUser, g.idpDisplayName()),
 			Err:     fmt.Errorf("disallowed user %q", targetUser),
 		}
 	}
@@ -764,7 +798,11 @@ func (g *Gateway) handleCaptiveSession(
 	if err != nil || status != http.StatusCreated || created.Code == "" || created.URL == "" || created.PollToken == "" {
 		g.logger.Printf("session create failed router=%s user=%s ip=%s status=%d err=%v",
 			g.cfg.RouterName, targetUser, clientIP, status, err)
-		failAndClose(1, "Unable to contact auth.example.org to start SSH approval.\n")
+		if err == nil && (status == http.StatusForbidden || status == http.StatusUnauthorized || status == http.StatusBadRequest) && strings.TrimSpace(created.Error) != "" {
+			failAndClose(1, fmt.Sprintf("SSH login rejected by %s: %s\n", g.idpDisplayName(), strings.TrimSpace(created.Error)))
+			return
+		}
+		failAndClose(1, fmt.Sprintf("Unable to contact %s to start SSH approval.\n", g.idpDisplayName()))
 		return
 	}
 
@@ -990,7 +1028,7 @@ func (g *Gateway) handleCaptiveSession(
 	certPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(approved.Certificate))
 	if err != nil {
 		g.logger.Printf("parse cert failed router=%s code=%s err=%v", g.cfg.RouterName, created.Code, err)
-		failAndClose(1, "\nReceived an invalid SSH certificate from auth.example.org.\n")
+		failAndClose(1, fmt.Sprintf("\nReceived an invalid SSH certificate from %s.\n", g.idpDisplayName()))
 		return
 	}
 	cert, ok := certPub.(*ssh.Certificate)
