@@ -32,15 +32,15 @@ describe("WebAuthn Passkey vs FIDO U2F options", () => {
   };
 
   it("generates discoverable passkey auth options", async () => {
-    const opts = await createPasskeyAuthOptions("auth.j7n.moe");
-    assert.equal(opts.rpId, "auth.j7n.moe");
+    const opts = await createPasskeyAuthOptions("auth.example.org");
+    assert.equal(opts.rpId, "auth.example.org");
     assert.equal(opts.userVerification, "preferred");
     assert.deepEqual(opts.allowCredentials, []);
   });
 
   it("generates FIDO U2F auth options with allowCredentials and discouraged UV", async () => {
-    const opts = await createU2fAuthOptions("auth.j7n.moe", [sampleCred]);
-    assert.equal(opts.rpId, "auth.j7n.moe");
+    const opts = await createU2fAuthOptions("auth.example.org", [sampleCred]);
+    assert.equal(opts.rpId, "auth.example.org");
     assert.equal(opts.userVerification, "discouraged");
     assert.deepEqual(opts.allowCredentials, [
       { id: sampleCred.id, type: "public-key", transports: ["usb", "nfc"] },
@@ -50,7 +50,7 @@ describe("WebAuthn Passkey vs FIDO U2F options", () => {
   it("generates distinct registration options for passkey vs u2f", async () => {
     const passkeyOpts = await createCredentialRegistrationOptions({
       rpName: "j7n Zero-Trust SSO",
-      rpId: "auth.j7n.moe",
+      rpId: "auth.example.org",
       userId: "user-1",
       userName: "admin@j7n.moe",
       userDisplayName: "Jacob",
@@ -64,7 +64,7 @@ describe("WebAuthn Passkey vs FIDO U2F options", () => {
 
     const u2fOpts = await createCredentialRegistrationOptions({
       rpName: "j7n Zero-Trust SSO",
-      rpId: "auth.j7n.moe",
+      rpId: "auth.example.org",
       userId: "user-1",
       userName: "admin@j7n.moe",
       userDisplayName: "Jacob",
@@ -97,7 +97,7 @@ describe("QR and UI escaping / CSP invariants", () => {
         authorizeQuery: `client_id=${xss}`,
         clientName: xss,
         csrfToken: "csrf-123",
-        rpId: "auth.j7n.moe",
+        rpId: "auth.example.org",
         error: xss,
       }),
       renderEnrollPage({
@@ -105,7 +105,7 @@ describe("QR and UI escaping / CSP invariants", () => {
         displayName: xss,
         groups: [xss],
         csrfToken: "csrf-123",
-        rpId: "auth.j7n.moe",
+        rpId: "auth.example.org",
         hasPassword: true,
         hasTotp: false,
         credentials: [

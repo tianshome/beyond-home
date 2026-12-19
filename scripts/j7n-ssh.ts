@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * j7n-ssh — Zero-dependency Node 24 CLI for auth.j7n.moe Ed25519 SSH User CA.
+ * j7n-ssh — Zero-dependency Node 24 CLI for auth.example.org Ed25519 SSH User CA.
  *
  * Commands:
- *   j7n-ssh login [--ttl 3600] [--key ~/.ssh/j7n_ephemeral_ed25519] [--principals a,b] [--no-agent] [--url https://auth.j7n.moe]
+ *   j7n-ssh login [--ttl 3600] [--key ~/.ssh/j7n_ephemeral_ed25519] [--principals a,b] [--no-agent] [--url https://auth.example.org]
  *   j7n-ssh status [--key ~/.ssh/j7n_ephemeral_ed25519]
  *   j7n-ssh logout [--key ~/.ssh/j7n_ephemeral_ed25519]
- *   j7n-ssh ca-pub [--url https://auth.j7n.moe]
+ *   j7n-ssh ca-pub [--url https://auth.example.org]
  */
 
 import { execFileSync } from "node:child_process";
@@ -22,7 +22,27 @@ import {
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 
-const DEFAULT_BASE_URL = process.env.SSO_BASE_URL ?? "https://auth.j7n.moe";
+function resolveDefaultBaseUrl(): string {
+  if (process.env.SSO_BASE_URL?.trim()) {
+    return process.env.SSO_BASE_URL.trim().replace(/\/+$/, "");
+  }
+  const localConfigPath = new URL("../infra/local.config.json", import.meta.url);
+  if (existsSync(localConfigPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(localConfigPath, "utf8")) as {
+        idpBaseUrl?: unknown;
+      };
+      if (typeof parsed.idpBaseUrl === "string" && parsed.idpBaseUrl.trim().length > 0) {
+        return parsed.idpBaseUrl.trim().replace(/\/+$/, "");
+      }
+    } catch {
+      // Fall through to default placeholder URL.
+    }
+  }
+  return "https://auth.example.org";
+}
+
+const DEFAULT_BASE_URL = resolveDefaultBaseUrl();
 const DEFAULT_CLIENT_ID = process.env.J7N_SSH_CLIENT_ID ?? "j7n-ssh-cli";
 const DEFAULT_KEY_PATH = "~/.ssh/j7n_ephemeral_ed25519";
 const DEFAULT_TTL_SECONDS = 3600;

@@ -21,8 +21,28 @@ if (!inviteFile || !fs.existsSync(inviteFile)) {
   console.error("Usage: node verify-browser-e2e.mjs <path-to-single-use-invite-file>");
   process.exit(1);
 }
+function resolveDefaultIdpBaseUrl(): string {
+  if (process.env.SSO_BASE_URL?.trim()) {
+    return process.env.SSO_BASE_URL.trim().replace(/\/+$/, "");
+  }
+  const localConfigPath = new URL("../infra/local.config.json", import.meta.url);
+  if (fs.existsSync(localConfigPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(localConfigPath, "utf8"));
+      if (typeof parsed.idpBaseUrl === "string" && parsed.idpBaseUrl.trim().length > 0) {
+        return parsed.idpBaseUrl.trim().replace(/\/+$/, "");
+      }
+    } catch {
+      // Fall through to default placeholder URL.
+    }
+  }
+  return "https://auth.example.org";
+}
+
+const IDP_BASE_URL = resolveDefaultIdpBaseUrl();
+const IDP_ORIGIN = new URL(IDP_BASE_URL).origin;
 const inviteUrl = fs.readFileSync(inviteFile, "utf8").trim();
-if (!inviteUrl.startsWith("https://auth.j7n.moe/enroll?token=")) {
+if (!inviteUrl.startsWith(`${IDP_BASE_URL}/enroll?token=`)) {
   console.error("Invalid invite URL format in invite file");
   process.exit(1);
 }
@@ -114,7 +134,7 @@ try {
 
   // 2. Logout cleanly
   await Promise.all([
-    page.waitForURL((u) => u.origin === "https://auth.j7n.moe" && u.pathname === "/", { timeout: 10000 }),
+    page.waitForURL((u) => u.origin === IDP_ORIGIN && u.pathname === "/", { timeout: 10000 }),
     page.click("#btn-logout"),
   ]);
   await page.waitForLoadState("networkidle");
@@ -152,7 +172,7 @@ try {
   }
   console.log(`PASS 4/5: Reload returned HTTP ${reloadRes.status()} "${reloadTitle}"`);
 
-  // 5. Second *.j7n.me subdomain must achieve seamless SSO (NO auth.j7n.moe login prompt!)
+  // 5. Second *.j7n.me subdomain must achieve seamless SSO (NO IdP login prompt!)
   phase = "sibling-sso";
   const sibRes = await page.goto(SIBLING_SUBDOMAIN, { waitUntil: "domcontentloaded", timeout: 20000 }).catch((err) => {
     throw new Error(`Sibling navigation error: ${err.message}`);
@@ -161,7 +181,7 @@ try {
   if (sawDoubleBaseDomain) {
     throw new Error("REGRESSION: observed .j7n.me.j7n.me redirect on sibling subdomain!");
   }
-  if (sibUrl.startsWith("https://auth.j7n.moe/")) {
+  if (sibUrl.startsWith(`${IDP_ORIGIN}/`)) {
     throw new Error(`Sibling subdomain prompted login again: ${redactUrl(sibUrl)}`);
   }
   const sibHost = new URL(sibUrl).hostname;
@@ -173,7 +193,7 @@ try {
     (h) => h.phase === "sibling-sso" && h.url.includes("tianshome.cloudflareaccess.com/cdn-cgi/access/login/"),
   );
   console.log(
-    `PASS 5/5: Sibling ${expectedSibHost} seamless SSO (HTTP ${sibRes?.status()}, no auth.j7n.moe login prompt, cf_reused_session=${sibSawAccessAuth})`,
+    `PASS 5/5: Sibling ${expectedSibHost} seamless SSO (HTTP ${sibRes?.status()}, no IdP login prompt, cf_reused_session=${sibSawAccessAuth})`,
   );
 
   // Also summarize cookie names/domains (NO values!)

@@ -414,8 +414,8 @@ export function safeInternalRedirect(target: string | null | undefined): string 
     return "/account";
   }
   try {
-    const parsed = new URL(trimmed, "https://auth.j7n.moe");
-    if (parsed.origin !== "https://auth.j7n.moe") return "/account";
+    const parsed = new URL(trimmed, "https://auth.example.org");
+    if (parsed.origin !== "https://auth.example.org") return "/account";
     return `${parsed.pathname}${parsed.search}${parsed.hash}`;
   } catch {
     return "/account";

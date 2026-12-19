@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"j7n-ssh-agent/internal/gateway"
+	"beyond-home-ssh-agent/internal/gateway"
 )
 
 var version = "dev"
@@ -21,7 +21,7 @@ func main() {
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	listenAddr := flag.String("listen", gateway.DefaultListenAddr, "TCP address to listen on")
 	upstreamAddr := flag.String("upstream", gateway.DefaultUpstreamAddr, "Local OpenSSH sshd address")
-	idpURL := flag.String("idp-url", gateway.DefaultIdpBaseURL, "Base URL of auth.j7n.moe IdP")
+	idpURL := flag.String("idp-url", gateway.DefaultIdpBaseURL, "Base URL of auth.example.org IdP")
 	routerName := flag.String("router-name", "", "Router identifier displayed on approval page (defaults to hostname)")
 	tokenFile := flag.String("token-file", "", "Path to file containing SSH_AGENT_TOKEN (fallback if env unset)")
 	allowedUsers := flag.String("allowed-users", gateway.DefaultAllowedUsers, "Comma-separated list of permitted login accounts")
@@ -32,11 +32,11 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("j7n-ssh-agent %s\n", version)
+		fmt.Printf("beyond-home-ssh-agent %s\n", version)
 		return
 	}
 
-	logger := log.New(os.Stdout, "j7n-ssh-agent: ", log.LstdFlags)
+	logger := log.New(os.Stdout, "beyond-home-ssh-agent: ", log.LstdFlags)
 
 	token := strings.TrimSpace(os.Getenv("SSH_AGENT_TOKEN"))
 	if token == "" && *tokenFile != "" {

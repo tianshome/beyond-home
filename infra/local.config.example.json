@@ -1,4 +1,6 @@
 {
+  "idpDomain": "auth.example.org",
+  "idpBaseUrl": "https://auth.example.org",
   "knownIds": {
     "accountId": "<YOUR_CLOUDFLARE_ACCOUNT_ID>",
     "authDomain": "<YOUR_TEAM>.cloudflareaccess.com",

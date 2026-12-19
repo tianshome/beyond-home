@@ -324,7 +324,7 @@ async function main() {
   state.oidc_kid = secretResult.kid;
   state.oidc_client_id = "cloudflare-access-tianshome";
   state.worker_name = "j7n-sso-idp";
-  state.issuer_url = "https://auth.j7n.moe";
+  state.issuer_url = `https://${process.env.SSO_IDP_DOMAIN?.trim() || "auth.example.org"}`;
   writeState(state);
 
   console.log("Phase A summary:");

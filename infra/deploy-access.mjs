@@ -18,6 +18,9 @@ const OTC_ALLOW_POLICY_NAME = "j7n-sso-otc-untrusted-allow";
 const SA_POLICY_NAME = "j7n-cli-service-auth";
 const APP_NAME = "j7n.me Internal Sites (BeyondCorp)";
 
+const IDP_DOMAIN = LOCAL_CONFIG.idpDomain || "auth.example.org";
+const IDP_BASE_URL = (LOCAL_CONFIG.idpBaseUrl || `https://${IDP_DOMAIN}`).replace(/\/+$/, "");
+
 const PILOT_DESTINATIONS = LOCAL_CONFIG.pilotDestinations;
 const FULL_DESTINATIONS = LOCAL_CONFIG.fullDestinations;
 
@@ -77,9 +80,9 @@ async function ensureOidcIdp(accountId, state, dryRun) {
     config: {
       client_id: oidcClient.client_id,
       client_secret: oidcClient.client_secret,
-      auth_url: "https://auth.j7n.moe/oauth2/authorize",
-      token_url: "https://auth.j7n.moe/oauth2/token",
-      certs_url: "https://auth.j7n.moe/.well-known/jwks.json",
+      auth_url: `${IDP_BASE_URL}/oauth2/authorize`,
+      token_url: `${IDP_BASE_URL}/oauth2/token`,
+      certs_url: `${IDP_BASE_URL}/.well-known/jwks.json`,
       pkce_enabled: true,
       email_claim_name: "email",
       claims: ["otc", "groups"],
@@ -365,7 +368,7 @@ async function verifyPilot() {
   let hop2Location = res2.headers.get("location") || "";
   if (
     (res2.status === 302 || res2.status === 307) &&
-    hop2Location.startsWith("https://auth.j7n.moe/oauth2/authorize")
+    hop2Location.startsWith(`${IDP_BASE_URL}/oauth2/authorize`)
   ) {
     // Direct HTTP redirect
   } else if (res2.status === 200) {
@@ -373,7 +376,7 @@ async function verifyPilot() {
     const m = body2.match(/https:\/\/auth\.j7n\.moe\/oauth2\/authorize\?[^"'<>]+/);
     if (!m) {
       throw new Error(
-        `Pilot hop 2 check failed: status=200 but no auth.j7n.moe/oauth2/authorize URL found`
+        `Pilot hop 2 check failed: status=200 but no ${IDP_DOMAIN}/oauth2/authorize URL found`
       );
     }
     hop2Location = m[0].replaceAll("&amp;", "&");
@@ -388,10 +391,10 @@ async function verifyPilot() {
   );
   const res3 = await fetch(hop2Location, { redirect: "manual" });
   console.log(
-    `  Hop 3 OK (auth.j7n.moe): HTTP ${res3.status} csp=${Boolean(res3.headers.get("content-security-policy"))}`
+    `  Hop 3 OK (${IDP_DOMAIN}): HTTP ${res3.status} csp=${Boolean(res3.headers.get("content-security-policy"))}`
   );
   if (res3.status !== 200) {
-    throw new Error(`Pilot hop 3 check failed: expected 200 from auth.j7n.moe, got ${res3.status}`);
+    throw new Error(`Pilot hop 3 check failed: expected 200 from ${IDP_DOMAIN}, got ${res3.status}`);
   }
 
   // Service token check (never print secrets!)

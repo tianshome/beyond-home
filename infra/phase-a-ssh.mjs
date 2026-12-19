@@ -16,7 +16,8 @@ import {
 } from "./lib.mjs";
 
 const TIANSHOME_NET_ZONE_ID = LOCAL_CONFIG.tianshomeNetZoneId;
-const CA_COMMENT = "j7n-ssh-user-ca@auth.j7n.moe";
+const IDP_DOMAIN = LOCAL_CONFIG.idpDomain || "auth.example.org";
+const CA_COMMENT = `j7n-ssh-user-ca@${IDP_DOMAIN}`;
 const SSH_SNAPSHOT_PATH = path.join(INFRA_DIR, "pre-ssh-tunnels-snapshot.json");
 const CA_PUB_PATH = path.join(INFRA_DIR, "j7n_user_ca.pub");
 

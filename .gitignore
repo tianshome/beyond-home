@@ -9,6 +9,7 @@ dist/
 agent/dist/
 infra/state.json
 infra/local.config.json
+infra/j7n_user_ca.pub
 infra/pre-rollout-snapshot.json
 infra/pre-ssh-tunnels-snapshot.json
 docs/ssh-examples/routers_ssh_config

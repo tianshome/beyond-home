@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"j7n-ssh-agent/internal/qr"
+	"beyond-home-ssh-agent/internal/qr"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -27,7 +27,7 @@ import (
 const (
 	DefaultListenAddr        = ":2222"
 	DefaultUpstreamAddr      = "127.0.0.1:22"
-	DefaultIdpBaseURL        = "https://auth.j7n.moe"
+	DefaultIdpBaseURL        = "https://auth.example.org"
 	DefaultAllowedUsers      = "root,ubuntu"
 	DefaultHostKeyPaths      = "/etc/ssh/ssh_host_ed25519_key,/etc/ssh/ssh_host_ecdsa_key,/etc/ssh/ssh_host_rsa_key"
 	DefaultMaxConcurrentAuth = 32
@@ -192,7 +192,7 @@ func New(cfg Config) (*Gateway, error) {
 
 	logger := cfg.Logger
 	if logger == nil {
-		logger = log.New(os.Stdout, "j7n-ssh-agent: ", log.LstdFlags)
+		logger = log.New(os.Stdout, "beyond-home-ssh-agent: ", log.LstdFlags)
 	}
 
 	allowed := make(map[string]struct{}, len(cfg.AllowedUsers))
@@ -386,7 +386,7 @@ func (g *Gateway) checkAllowedUser(conn ssh.ConnMetadata) (*ssh.Permissions, err
 	targetUser := conn.User()
 	if _, ok := g.allowedUsers[targetUser]; !ok {
 		return nil, &ssh.BannerError{
-			Message: fmt.Sprintf("Account %q is not permitted via auth.j7n.moe SSH gateway.\n", targetUser),
+			Message: fmt.Sprintf("Account %q is not permitted via auth.example.org SSH gateway.\n", targetUser),
 			Err:     fmt.Errorf("disallowed user %q", targetUser),
 		}
 	}
@@ -764,7 +764,7 @@ func (g *Gateway) handleCaptiveSession(
 	if err != nil || status != http.StatusCreated || created.Code == "" || created.URL == "" || created.PollToken == "" {
 		g.logger.Printf("session create failed router=%s user=%s ip=%s status=%d err=%v",
 			g.cfg.RouterName, targetUser, clientIP, status, err)
-		failAndClose(1, "Unable to contact auth.j7n.moe to start SSH approval.\n")
+		failAndClose(1, "Unable to contact auth.example.org to start SSH approval.\n")
 		return
 	}
 
@@ -990,7 +990,7 @@ func (g *Gateway) handleCaptiveSession(
 	certPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(approved.Certificate))
 	if err != nil {
 		g.logger.Printf("parse cert failed router=%s code=%s err=%v", g.cfg.RouterName, created.Code, err)
-		failAndClose(1, "\nReceived an invalid SSH certificate from auth.j7n.moe.\n")
+		failAndClose(1, "\nReceived an invalid SSH certificate from auth.example.org.\n")
 		return
 	}
 	cert, ok := certPub.(*ssh.Certificate)
@@ -1018,7 +1018,7 @@ func (g *Gateway) handleCaptiveSession(
 		User:            targetUser,
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(certSigner)},
 		HostKeyCallback: g.upstreamHostKeyCallback,
-		ClientVersion:   "SSH-2.0-j7n-ssh-agent",
+		ClientVersion:   "SSH-2.0-beyond-home-ssh-agent",
 		Timeout:         10 * time.Second,
 	}
 	upConn, upChans, upReqs, err := ssh.NewClientConn(upRaw, g.cfg.UpstreamAddr, upCfg)

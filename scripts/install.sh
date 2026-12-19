@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-line installer / uninstaller for j7n-ssh-agent (beyond-home).
+# One-line installer / uninstaller for beyond-home-ssh-agent (beyond-home).
 # Installs the static Go binary from GitHub Releases (with SHA-256 verification),
 # configures the systemd unit, and optionally configures OpenSSH sshd User CA
 # trust without touching existing authorized_keys.
 
 DEFAULT_REPO="tianshome/beyond-home"
-DEFAULT_IDP_URL="https://auth.j7n.moe"
+DEFAULT_IDP_URL="https://auth.example.org"
 DEFAULT_LISTEN=":2222"
 DEFAULT_UPSTREAM="127.0.0.1:22"
 DEFAULT_ALLOWED_USERS="root,ubuntu"
-DEFAULT_SERVICE_NAME="j7n-ssh-agent"
-DEFAULT_BIN_PATH="/usr/local/bin/j7n-ssh-agent"
-DEFAULT_ENV_DIR="/etc/j7n-ssh-agent"
-SSH_CA_PUBKEY_DEST="/etc/ssh/j7n_user_ca.pub"
+DEFAULT_SERVICE_NAME="beyond-home-ssh-agent"
+DEFAULT_BIN_PATH="/usr/local/bin/beyond-home-ssh-agent"
+DEFAULT_ENV_DIR="/etc/beyond-home-ssh-agent"
+SSH_CA_PUBKEY_DEST="/etc/ssh/beyond_home_user_ca.pub"
 SSH_CA_PRINCIPALS_DIR="/etc/ssh/auth_principals"
-SSH_CA_DROPIN_PATH="/etc/ssh/sshd_config.d/45-j7n-ca.conf"
+SSH_CA_DROPIN_PATH="/etc/ssh/sshd_config.d/45-beyond-home-ca.conf"
 AUTHORIZED_KEYS_PATH="/root/.ssh/authorized_keys"
 
 UNINSTALL="${SSH_AGENT_UNINSTALL:-0}"
@@ -29,7 +29,13 @@ NO_SSH_CA="${SSH_AGENT_NO_SSH_CA:-0}"
 
 ARG_TOKEN=""
 TOKEN_FILE="${SSH_AGENT_TOKEN_FILE:-}"
-IDP_URL="${SSH_AGENT_IDP_URL:-$DEFAULT_IDP_URL}"
+EXPLICIT_IDP_URL=0
+if [ -n "${SSH_AGENT_IDP_URL:-}" ]; then
+  EXPLICIT_IDP_URL=1
+  IDP_URL="$SSH_AGENT_IDP_URL"
+else
+  IDP_URL="$DEFAULT_IDP_URL"
+fi
 LISTEN_ADDR="${SSH_AGENT_LISTEN:-$DEFAULT_LISTEN}"
 UPSTREAM_ADDR="${SSH_AGENT_UPSTREAM:-$DEFAULT_UPSTREAM}"
 ROUTER_NAME="${SSH_AGENT_ROUTER_NAME:-}"
@@ -45,21 +51,21 @@ BIN_PATH="${SSH_AGENT_BIN_PATH:-$DEFAULT_BIN_PATH}"
 ENV_DIR="${SSH_AGENT_ENV_DIR:-$DEFAULT_ENV_DIR}"
 
 log() {
-  printf '[j7n-ssh-agent] %s\n' "$*"
+  printf '[beyond-home-ssh-agent] %s\n' "$*"
 }
 
 warn() {
-  printf '[j7n-ssh-agent] WARNING: %s\n' "$*" >&2
+  printf '[beyond-home-ssh-agent] WARNING: %s\n' "$*" >&2
 }
 
 die() {
-  printf '[j7n-ssh-agent] ERROR: %s\n' "$*" >&2
+  printf '[beyond-home-ssh-agent] ERROR: %s\n' "$*" >&2
   exit 1
 }
 
 usage() {
   cat <<'EOF'
-Install, upgrade, or uninstall j7n-ssh-agent (Zero-Trust SSH URL/QR gateway).
+Install, upgrade, or uninstall beyond-home-ssh-agent (Zero-Trust SSH URL/QR gateway).
 
 Usage:
   curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | sudo bash
@@ -71,7 +77,7 @@ Uninstall:
   curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | sudo bash -s -- --uninstall --purge
 
 Modes:
-  install                  Install or upgrade j7n-ssh-agent (default)
+  install                  Install or upgrade beyond-home-ssh-agent (default)
   uninstall, --uninstall   Stop/remove service, binary, and token dir (env: SSH_AGENT_UNINSTALL=1)
   --purge, --remove-ssh-ca With --uninstall, also remove sshd User CA drop-in, CA pubkey, and auth_principals
   --keep-config            With --uninstall, preserve <env-dir>/agent.env
@@ -79,7 +85,7 @@ Modes:
 Options:
   --token <token>          SSH agent bearer token (env: SSH_AGENT_TOKEN)
   --token-file <path>      Read SSH_AGENT_TOKEN from file (env: SSH_AGENT_TOKEN_FILE)
-  --idp-url <url>          IdP base URL (default: https://auth.j7n.moe; env: SSH_AGENT_IDP_URL)
+  --idp-url <url>          IdP base URL (default: https://auth.example.org; env: SSH_AGENT_IDP_URL)
   --listen <addr>          Gateway TCP listen address (default: :2222; env: SSH_AGENT_LISTEN)
   --upstream <addr>        Local OpenSSH sshd address (default: 127.0.0.1:22; env: SSH_AGENT_UPSTREAM)
   --router-name <name>     Host label shown on approval page (default: hostname; alias: --name)
@@ -93,9 +99,9 @@ Options:
   --skip-checksum          Skip SHA256SUMS verification (enabled by default)
   --no-ssh-ca              Skip configuring OpenSSH sshd User CA trust (env: SSH_AGENT_NO_SSH_CA=1)
   --ca-pubkey-file <path>  Read Ed25519 SSH User CA public key from local file
-  --service-name <name>    systemd unit name (default: j7n-ssh-agent; env: SSH_AGENT_SERVICE_NAME)
-  --bin-path <path>        Binary destination (default: /usr/local/bin/j7n-ssh-agent; env: SSH_AGENT_BIN_PATH)
-  --env-dir <dir>          Token env directory (default: /etc/j7n-ssh-agent; env: SSH_AGENT_ENV_DIR)
+  --service-name <name>    systemd unit name (default: beyond-home-ssh-agent; env: SSH_AGENT_SERVICE_NAME)
+  --bin-path <path>        Binary destination (default: /usr/local/bin/beyond-home-ssh-agent; env: SSH_AGENT_BIN_PATH)
+  --env-dir <dir>          Token env directory (default: /etc/beyond-home-ssh-agent; env: SSH_AGENT_ENV_DIR)
   --no-verify              Skip post-install systemd and SSH banner checks
   -h, --help               Show this help
 EOF
@@ -138,6 +144,7 @@ while [ "$#" -gt 0 ]; do
     --idp-url)
       require_arg "$@"
       IDP_URL="$2"
+      EXPLICIT_IDP_URL=1
       shift 2
       ;;
     --listen)
@@ -235,12 +242,6 @@ SERVICE_NAME="${SERVICE_NAME%.service}"
 ENV_FILE="${ENV_DIR}/agent.env"
 UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
 
-# Normalize IDP_URL (strip trailing slashes)
-IDP_URL="$(printf '%s' "$IDP_URL" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
-while [[ "$IDP_URL" == */ ]]; do
-  IDP_URL="${IDP_URL%/}"
-done
-
 # Normalize VERSION tag
 if [ "$VERSION" != "latest" ] && [[ "$VERSION" != v* ]]; then
   VERSION="v${VERSION}"
@@ -262,7 +263,7 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-trim_token() {
+trim_value() {
   printf '%s' "$1" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//'
 }
 
@@ -419,11 +420,11 @@ do_uninstall() {
 
     if $SUDO test -f "$SSH_CA_DROPIN_PATH"; then
       had_dropin=1
-      $SUDO cp -a "$SSH_CA_DROPIN_PATH" "$backup_dir/45-j7n-ca.conf"
+      $SUDO cp -a "$SSH_CA_DROPIN_PATH" "$backup_dir/45-beyond-home-ca.conf"
     fi
     if $SUDO test -f "$SSH_CA_PUBKEY_DEST"; then
       had_ca=1
-      $SUDO cp -a "$SSH_CA_PUBKEY_DEST" "$backup_dir/j7n_user_ca.pub"
+      $SUDO cp -a "$SSH_CA_PUBKEY_DEST" "$backup_dir/beyond_home_user_ca.pub"
     fi
     if $SUDO test -d "$SSH_CA_PRINCIPALS_DIR"; then
       had_principals=1
@@ -438,10 +439,10 @@ do_uninstall() {
         if ! $SUDO "$sshd_bin" -t >/dev/null 2>&1; then
           warn "sshd -t failed after removing SSH CA files; restoring backup."
           if [ "$had_dropin" -eq 1 ]; then
-            $SUDO cp -a "$backup_dir/45-j7n-ca.conf" "$SSH_CA_DROPIN_PATH"
+            $SUDO cp -a "$backup_dir/45-beyond-home-ca.conf" "$SSH_CA_DROPIN_PATH"
           fi
           if [ "$had_ca" -eq 1 ]; then
-            $SUDO cp -a "$backup_dir/j7n_user_ca.pub" "$SSH_CA_PUBKEY_DEST"
+            $SUDO cp -a "$backup_dir/beyond_home_user_ca.pub" "$SSH_CA_PUBKEY_DEST"
           fi
           if [ "$had_principals" -eq 1 ]; then
             $SUDO rm -rf "$SSH_CA_PRINCIPALS_DIR"
@@ -472,17 +473,54 @@ fi
 [ "$(uname -s)" = "Linux" ] || die "This installer supports Linux hosts with systemd."
 command -v systemctl >/dev/null 2>&1 || die "systemctl is required to manage the ${SERVICE_NAME} service."
 
-case "$IDP_URL" in
-  http://*|https://*) ;;
-  *)
-    die "--idp-url must start with http:// or https:// (got '${IDP_URL}')"
-    ;;
-esac
+HAS_NON_INTERACTIVE_TOKEN=0
+if [ -n "$ARG_TOKEN" ] || [ -n "${SSH_AGENT_TOKEN:-}" ] || [ -n "$TOKEN_FILE" ]; then
+  HAS_NON_INTERACTIVE_TOKEN=1
+fi
+
+resolve_idp_url() {
+  local url="$IDP_URL"
+  if [ "$EXPLICIT_IDP_URL" -eq 0 ]; then
+    local existing_url=""
+    if $SUDO test -f "$ENV_FILE"; then
+      local line
+      line="$($SUDO grep -E '^[[:space:]]*SSH_AGENT_IDP_URL=' "$ENV_FILE" | tail -n 1 || true)"
+      if [ -n "$line" ]; then
+        existing_url="$(trim_value "${line#*=}")"
+      fi
+    fi
+
+    if [ -n "$existing_url" ]; then
+      url="$existing_url"
+    elif [ -r /dev/tty ] && [ -w /dev/tty ] && [ "$HAS_NON_INTERACTIVE_TOKEN" -eq 0 ]; then
+      local prompted_url=""
+      printf 'Enter IdP URL [%s]: ' "$DEFAULT_IDP_URL" > /dev/tty
+      IFS= read -r prompted_url < /dev/tty || true
+      prompted_url="$(trim_value "$prompted_url")"
+      url="${prompted_url:-$DEFAULT_IDP_URL}"
+    else
+      url="$DEFAULT_IDP_URL"
+    fi
+  fi
+
+  url="$(trim_value "$url")"
+  while [[ "$url" == */ ]]; do
+    url="${url%/}"
+  done
+
+  case "$url" in
+    http://*|https://*) ;;
+    *)
+      die "--idp-url must start with http:// or https:// (got '${url}')"
+      ;;
+  esac
+  printf '%s' "$url"
+}
 
 if [ -z "$ROUTER_NAME" ]; then
   ROUTER_NAME="$(hostname -s 2>/dev/null || hostname)"
 fi
-ROUTER_NAME="$(trim_token "$ROUTER_NAME")"
+ROUTER_NAME="$(trim_value "$ROUTER_NAME")"
 [ -n "$ROUTER_NAME" ] || die "Could not determine hostname; pass --router-name."
 
 # Resolve SSH_AGENT_TOKEN without exposing it in argv/ps output
@@ -503,12 +541,12 @@ resolve_token() {
     fi
   fi
 
-  tok="$(trim_token "$tok")"
+  tok="$(trim_value "$tok")"
   if [ -z "$tok" ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
     printf 'Enter SSH_AGENT_TOKEN: ' > /dev/tty
     IFS= read -rs tok < /dev/tty || true
     printf '\n' > /dev/tty
-    tok="$(trim_token "$tok")"
+    tok="$(trim_value "$tok")"
   fi
 
   if [ -z "$tok" ]; then
@@ -566,7 +604,7 @@ setup_ssh_ca() {
   IFS=','
   for raw_user in $ALLOWED_USERS; do
     local u
-    u="$(trim_token "$raw_user")"
+    u="$(trim_value "$raw_user")"
     [ -n "$u" ] || continue
     if ! printf '%s' "$u" | grep -Eq '^[a-zA-Z0-9._-]+$'; then
       IFS="$IFS_SAVED"
@@ -601,23 +639,23 @@ setup_ssh_ca() {
   local had_prev_dropin=0
   if $SUDO test -f "$SSH_CA_DROPIN_PATH"; then
     had_prev_dropin=1
-    $SUDO cp -a "$SSH_CA_DROPIN_PATH" "$TMP_DIR/45-j7n-ca.conf.prev"
+    $SUDO cp -a "$SSH_CA_DROPIN_PATH" "$TMP_DIR/45-beyond-home-ca.conf.prev"
   fi
 
   $SUDO install -d -m 0755 -o root -g root /etc/ssh/sshd_config.d
-  cat <<'EOF' > "$TMP_DIR/45-j7n-ca.conf"
+  cat <<'EOF' > "$TMP_DIR/45-beyond-home-ca.conf"
 # Managed by beyond-home scripts/install.sh — preserves existing authorized_keys.
 # Do NOT set PubkeyAcceptedKeyTypes / PubkeyAcceptedAlgorithms here so legacy
 # authorized_keys continue to work.
 PubkeyAuthentication yes
-TrustedUserCAKeys /etc/ssh/j7n_user_ca.pub
+TrustedUserCAKeys /etc/ssh/beyond_home_user_ca.pub
 AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u
 EOF
-  $SUDO install -m 0644 -o root -g root "$TMP_DIR/45-j7n-ca.conf" "$SSH_CA_DROPIN_PATH"
+  $SUDO install -m 0644 -o root -g root "$TMP_DIR/45-beyond-home-ca.conf" "$SSH_CA_DROPIN_PATH"
 
   if ! $SUDO "$sshd_bin" -t >/dev/null 2>&1; then
     if [ "$had_prev_dropin" -eq 1 ]; then
-      $SUDO cp -a "$TMP_DIR/45-j7n-ca.conf.prev" "$SSH_CA_DROPIN_PATH"
+      $SUDO cp -a "$TMP_DIR/45-beyond-home-ca.conf.prev" "$SSH_CA_DROPIN_PATH"
     else
       $SUDO rm -f "$SSH_CA_DROPIN_PATH"
     fi
@@ -630,7 +668,7 @@ EOF
 
 acquire_binary() {
   local target_arch="$1"
-  local out_bin="$TMP_DIR/j7n-ssh-agent"
+  local out_bin="$TMP_DIR/beyond-home-ssh-agent"
 
   if [ -n "$LOCAL_BINARY" ]; then
     [ -f "$LOCAL_BINARY" ] || die "--binary not found: ${LOCAL_BINARY}"
@@ -661,7 +699,7 @@ acquire_binary() {
     local agent_dir="$TMP_DIR/src/agent"
     [ -d "$agent_dir" ] || die "Source archive does not contain agent/ directory."
 
-    log "Building j7n-ssh-agent (${build_ver}) for linux/${target_arch}..."
+    log "Building beyond-home-ssh-agent (${build_ver}) for linux/${target_arch}..."
     local goarch="$target_arch"
     local goarm=""
     if [ "$target_arch" = "armv7" ]; then
@@ -672,17 +710,17 @@ acquire_binary() {
       cd "$agent_dir"
       if [ -n "$goarm" ]; then
         CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" GOARM="$goarm" \
-          go build -trimpath -ldflags="-s -w -X main.version=${build_ver}" -o "$out_bin" ./cmd/j7n-ssh-agent
+          go build -trimpath -ldflags="-s -w -X main.version=${build_ver}" -o "$out_bin" ./cmd/beyond-home-ssh-agent
       else
         CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
-          go build -trimpath -ldflags="-s -w -X main.version=${build_ver}" -o "$out_bin" ./cmd/j7n-ssh-agent
+          go build -trimpath -ldflags="-s -w -X main.version=${build_ver}" -o "$out_bin" ./cmd/beyond-home-ssh-agent
       fi
     )
     chmod 0755 "$out_bin"
     return 0
   fi
 
-  local asset_name="j7n-ssh-agent-linux-${target_arch}"
+  local asset_name="beyond-home-ssh-agent-linux-${target_arch}"
   local base_url
   if [ "$VERSION" = "latest" ]; then
     base_url="https://github.com/${REPO}/releases/latest/download"
@@ -715,11 +753,11 @@ acquire_binary() {
   chmod 0755 "$out_bin"
 }
 
-write_token_env() {
+write_agent_env() {
   local token="$1"
   $SUDO install -d -m 0700 -o root -g root "$ENV_DIR"
   $SUDO install -m 0600 -o root -g root /dev/null "${ENV_FILE}.tmp.$$"
-  printf 'SSH_AGENT_TOKEN=%s\n' "$token" | $SUDO tee "${ENV_FILE}.tmp.$$" >/dev/null
+  printf 'SSH_AGENT_IDP_URL=%s\nSSH_AGENT_TOKEN=%s\n' "$IDP_URL" "$token" | $SUDO tee "${ENV_FILE}.tmp.$$" >/dev/null
   $SUDO chmod 0600 "${ENV_FILE}.tmp.$$"
   $SUDO chown root:root "${ENV_FILE}.tmp.$$"
   $SUDO mv -f "${ENV_FILE}.tmp.$$" "$ENV_FILE"
@@ -735,7 +773,7 @@ write_systemd_unit() {
   {
     cat <<EOF
 [Unit]
-Description=j7n Zero-Trust SSH URL Gateway (${ROUTER_NAME})
+Description=Beyond-Home Zero-Trust SSH URL Gateway (${ROUTER_NAME})
 After=network-online.target ssh.service sshd.service
 Wants=network-online.target
 
@@ -813,6 +851,7 @@ verify_service() {
 
 record_authorized_keys_pre
 RESOLVED_ARCH="$(detect_arch)"
+IDP_URL="$(resolve_idp_url)"
 RESOLVED_TOKEN="$(resolve_token)"
 
 if [ "$NO_SSH_CA" -eq 0 ]; then
@@ -822,10 +861,10 @@ else
 fi
 
 acquire_binary "$RESOLVED_ARCH"
-write_token_env "$RESOLVED_TOKEN"
+write_agent_env "$RESOLVED_TOKEN"
 
 $SUDO install -d -m 0755 -o root -g root "$(dirname "$BIN_PATH")"
-$SUDO install -m 0755 -o root -g root "$TMP_DIR/j7n-ssh-agent" "${BIN_PATH}.tmp.$$"
+$SUDO install -m 0755 -o root -g root "$TMP_DIR/beyond-home-ssh-agent" "${BIN_PATH}.tmp.$$"
 $SUDO mv -f "${BIN_PATH}.tmp.$$" "$BIN_PATH"
 log "Installed binary to ${BIN_PATH} (linux/${RESOLVED_ARCH})."
 

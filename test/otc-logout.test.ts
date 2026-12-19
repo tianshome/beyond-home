@@ -203,8 +203,8 @@ async function createOtcTestHarness() {
   const env: Env = {
     DB: db,
     AUTH_COORDINATOR: coord,
-    ISSUER_URL: "https://auth.j7n.moe",
-    RP_ID: "auth.j7n.moe",
+    ISSUER_URL: "https://auth.example.org",
+    RP_ID: "auth.example.org",
     RP_NAME: "j7n Zero-Trust SSO",
     OIDC_SIGNING_PRIVATE_JWK: JSON.stringify(privJwk),
     OIDC_SIGNING_PUBLIC_JWK: JSON.stringify(pubJwk),
@@ -216,7 +216,7 @@ async function createOtcTestHarness() {
 
   // Seed user and OIDC client
   const createUserRes = await worker.fetch(
-    new Request("https://auth.j7n.moe/api/admin/users", {
+    new Request("https://auth.example.org/api/admin/users", {
       method: "POST",
       headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -236,7 +236,7 @@ async function createOtcTestHarness() {
 
   const redirectUri = "https://tianshome.cloudflareaccess.com/cdn-cgi/access/callback";
   await worker.fetch(
-    new Request("https://auth.j7n.moe/api/admin/clients", {
+    new Request("https://auth.example.org/api/admin/clients", {
       method: "POST",
       headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -328,13 +328,13 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
 
     // Discovery advertises otc claim
     const disc = (await (
-      await worker.fetch(new Request("https://auth.j7n.moe/.well-known/openid-configuration"), h.env)
+      await worker.fetch(new Request("https://auth.example.org/.well-known/openid-configuration"), h.env)
     ).json()) as { claims_supported: string[] };
     assert.ok(disc.claims_supported.includes("otc"));
 
     // Unauthenticated & enroll-only sessions MUST NOT create/list OTCs
     const unauthCreate = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/account/otc/create", {
+      new Request("https://auth.example.org/api/account/otc/create", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -348,7 +348,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
     assert.equal(unauthCreate.status, 403);
 
     const enrollCreate = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/account/otc/create", {
+      new Request("https://auth.example.org/api/account/otc/create", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -363,7 +363,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
 
     // Trusted session generates an OTC with 5m code TTL and 15m session TTL
     const createRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/account/otc/create", {
+      new Request("https://auth.example.org/api/account/otc/create", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -397,11 +397,11 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
     assert.equal(created.otc.codeTtlSeconds, 300);
     assert.equal(created.otc.sessionTtlSeconds, 900);
     assert.ok(created.otc.qrSvg.startsWith("<svg "));
-    assert.ok(created.otc.quickLoginUrl.startsWith("https://auth.j7n.moe/login?tab=otc#otc="));
+    assert.ok(created.otc.quickLoginUrl.startsWith("https://auth.example.org/login?tab=otc#otc="));
 
     // Listing OTCs masks raw code (prefix only)
     const listRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/account/otc", {
+      new Request("https://auth.example.org/api/account/otc", {
         headers: { Cookie: cookieHeader(h.trustedJar) },
       }),
       h.env,
@@ -414,7 +414,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
     // Untrusted browser loads login page & redeems code case/hyphen insensitively
     let untrustedJar = mergeCookies(
       {},
-      await worker.fetch(new Request("https://auth.j7n.moe/login?tab=otc"), h.env),
+      await worker.fetch(new Request("https://auth.example.org/login?tab=otc"), h.env),
     );
     const untrustedCsrf = untrustedJar["__Host-csrf"] ?? "";
     const verifier = "V1l_1234567890_abcdefghijklmnopqrstuvwxyz0123456789";
@@ -431,7 +431,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
     });
 
     const redeemRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/auth/otc/verify", {
+      new Request("https://auth.example.org/api/auth/otc/verify", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -454,7 +454,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
 
     // Replay same OTC -> 401
     const replayRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/auth/otc/verify", {
+      new Request("https://auth.example.org/api/auth/otc/verify", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -470,7 +470,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
 
     // Untrusted session completes OIDC flow with otc: "true", amr: ["otc"], and bounded expires_in (~900s)
     const authzRes = await worker.fetch(
-      new Request(`https://auth.j7n.moe/oauth2/authorize?${authParams.toString()}`, {
+      new Request(`https://auth.example.org/oauth2/authorize?${authParams.toString()}`, {
         headers: { Cookie: cookieHeader(untrustedJar) },
       }),
       h.env,
@@ -478,7 +478,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
     assert.equal(authzRes.status, 302);
     const authCode = new URL(authzRes.headers.get("Location") ?? "").searchParams.get("code") ?? "";
     const tokRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/token", {
+      new Request("https://auth.example.org/oauth2/token", {
         method: "POST",
         headers: {
           Authorization: `Basic ${btoa(`cloudflare-access-tianshome:${h.clientSecret}`)}`,
@@ -501,7 +501,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
     };
     assert.ok(tok.expires_in > 800 && tok.expires_in <= 900, `expected ~900s expires_in, got ${tok.expires_in}`);
     const verifiedId = await verifyJwtEs256(tok.id_token, h.pubJwk, {
-      issuer: "https://auth.j7n.moe",
+      issuer: "https://auth.example.org",
       audience: "cloudflare-access-tianshome",
     });
     assert.equal(verifiedId.valid, true);
@@ -509,7 +509,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
     assert.deepEqual(verifiedId.payload?.amr, ["otc"]);
 
     const uiRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/userinfo", {
+      new Request("https://auth.example.org/oauth2/userinfo", {
         headers: { Authorization: `Bearer ${tok.access_token}` },
       }),
       h.env,
@@ -519,7 +519,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
 
     // Untrusted session sees warning card on / and NO Manage credentials link
     const homeRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/", { headers: { Cookie: cookieHeader(untrustedJar) } }),
+      new Request("https://auth.example.org/", { headers: { Cookie: cookieHeader(untrustedJar) } }),
       h.env,
     );
     assert.equal(homeRes.status, 200);
@@ -530,20 +530,20 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
 
     // Untrusted session is strictly blocked from /account, /enroll, /device, and all /api/account/* & /api/device/*
     const acctRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/account", { headers: { Cookie: cookieHeader(untrustedJar) } }),
+      new Request("https://auth.example.org/account", { headers: { Cookie: cookieHeader(untrustedJar) } }),
       h.env,
     );
     assert.equal(acctRes.status, 302);
     assert.equal(acctRes.headers.get("Location"), "/");
 
     const enrollPageRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/enroll", { headers: { Cookie: cookieHeader(untrustedJar) } }),
+      new Request("https://auth.example.org/enroll", { headers: { Cookie: cookieHeader(untrustedJar) } }),
       h.env,
     );
     assert.equal(enrollPageRes.status, 403);
 
     const devicePageRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/device", { headers: { Cookie: cookieHeader(untrustedJar) } }),
+      new Request("https://auth.example.org/device", { headers: { Cookie: cookieHeader(untrustedJar) } }),
       h.env,
     );
     assert.equal(devicePageRes.status, 302);
@@ -558,7 +558,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
       ["/api/device/approve", 403],
     ] as const) {
       const blocked = await worker.fetch(
-        new Request(`https://auth.j7n.moe${path}`, {
+        new Request(`https://auth.example.org${path}`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -575,7 +575,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
     // Trusted session sees active_session in OTC list and revokes it remotely
     const listAfter = (await (
       await worker.fetch(
-        new Request("https://auth.j7n.moe/api/account/otc", {
+        new Request("https://auth.example.org/api/account/otc", {
           headers: { Cookie: cookieHeader(h.trustedJar) },
         }),
         h.env,
@@ -584,7 +584,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
     assert.equal(listAfter.oneTimeCodes.find((x) => x.id === created.otc.id)?.status, "active_session");
 
     const revokeOtcRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/account/otc/revoke", {
+      new Request("https://auth.example.org/api/account/otc/revoke", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -600,7 +600,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
 
     // Revoked untrusted cookie now fails /oauth2/authorize (renders 200 login instead of 302 code)
     const afterRevokeAuthz = await worker.fetch(
-      new Request(`https://auth.j7n.moe/oauth2/authorize?${authParams.toString()}`, {
+      new Request(`https://auth.example.org/oauth2/authorize?${authParams.toString()}`, {
         headers: { Cookie: cookieHeader(untrustedJar) },
       }),
       h.env,
@@ -609,7 +609,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
 
     // Admin OTC create/list/revoke, expiry, and session revocation endpoints
     const adminOtcRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/admin/otc", {
+      new Request("https://auth.example.org/api/admin/otc", {
         method: "POST",
         headers: { Authorization: `Bearer ${h.adminToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({ email: "admin@j7n.moe", label: "Admin OTC", codeTtlSeconds: 60, sessionTtlSeconds: 600 }),
@@ -625,7 +625,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
       .bind(Math.floor(Date.now() / 1000) - 5, adminOtc.otcId)
       .run();
     const expiredAttempt = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/auth/otc/verify", {
+      new Request("https://auth.example.org/api/auth/otc/verify", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -643,7 +643,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
     const rlStatuses: number[] = [];
     for (let i = 0; i < 11; i++) {
       const r = await worker.fetch(
-        new Request("https://auth.j7n.moe/api/auth/otc/verify", {
+        new Request("https://auth.example.org/api/auth/otc/verify", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -662,7 +662,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
 
     // Revoke other sessions works and refuses deleting current session directly
     const selfRevoke = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/account/sessions/revoke", {
+      new Request("https://auth.example.org/api/account/sessions/revoke", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -693,7 +693,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
       )
       .run();
     const revokeOthers = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/account/sessions/revoke-others", {
+      new Request("https://auth.example.org/api/account/sessions/revoke-others", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -709,7 +709,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
 
     // Trusted session still gets otc: "false"
     const trustedAuthz = await worker.fetch(
-      new Request(`https://auth.j7n.moe/oauth2/authorize?${authParams.toString()}`, {
+      new Request(`https://auth.example.org/oauth2/authorize?${authParams.toString()}`, {
         headers: { Cookie: cookieHeader(h.trustedJar) },
       }),
       h.env,
@@ -717,7 +717,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
     const trustedCode = new URL(trustedAuthz.headers.get("Location") ?? "").searchParams.get("code") ?? "";
     const trustedTok = (await (
       await worker.fetch(
-        new Request("https://auth.j7n.moe/oauth2/token", {
+        new Request("https://auth.example.org/oauth2/token", {
           method: "POST",
           headers: {
             Authorization: `Basic ${btoa(`cloudflare-access-tianshome:${h.clientSecret}`)}`,
@@ -734,7 +734,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
       )
     ).json()) as { id_token: string };
     const trustedId = await verifyJwtEs256(trustedTok.id_token, h.pubJwk, {
-      issuer: "https://auth.j7n.moe",
+      issuer: "https://auth.example.org",
       audience: "cloudflare-access-tianshome",
     });
     assert.equal(trustedId.payload?.otc, "false");
@@ -743,7 +743,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
   it("serves GET /logout with strict CSP and supports SSO-only vs SSO+Cloudflare Access logout", async () => {
     const h = await createOtcTestHarness();
 
-    const logoutPage = await worker.fetch(new Request("https://auth.j7n.moe/logout"), h.env);
+    const logoutPage = await worker.fetch(new Request("https://auth.example.org/logout"), h.env);
     assert.equal(logoutPage.status, 200);
     const csp = logoutPage.headers.get("Content-Security-Policy") ?? "";
     assert.ok(csp.includes("script-src 'self'"));
@@ -754,7 +754,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
 
     // Default POST /logout returns redirectTo: "/"
     const ssoOnlyLogout = await worker.fetch(
-      new Request("https://auth.j7n.moe/logout", {
+      new Request("https://auth.example.org/logout", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -771,7 +771,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
 
     // Full logout with includeAccess: true returns bare Cloudflare Access logout URL (NO returnTo)
     const accessLogout = await worker.fetch(
-      new Request("https://auth.j7n.moe/logout", {
+      new Request("https://auth.example.org/logout", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -791,7 +791,7 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
 
     // Also verify form-encoded include_access=1 redirects 302 directly to Access logout
     const formLogout = await worker.fetch(
-      new Request("https://auth.j7n.moe/logout", {
+      new Request("https://auth.example.org/logout", {
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",

@@ -254,7 +254,7 @@ func startMockIdP(t *testing.T, caSigner ssh.Signer, token string, opts ...func(
 			mu.Lock()
 			sessions[code] = pending{pubKey: req.PublicKey, user: req.TargetUser, router: req.RouterName, poll: poll}
 			mu.Unlock()
-			url := "https://auth.j7n.moe/ssh/" + code
+			url := "https://auth.example.org/ssh/" + code
 			m.seenURLs <- url
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)

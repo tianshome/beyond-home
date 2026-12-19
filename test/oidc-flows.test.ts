@@ -177,8 +177,8 @@ async function createTestHarness() {
   const env: Env = {
     DB: db,
     AUTH_COORDINATOR: coord,
-    ISSUER_URL: "https://auth.j7n.moe",
-    RP_ID: "auth.j7n.moe",
+    ISSUER_URL: "https://auth.example.org",
+    RP_ID: "auth.example.org",
     RP_NAME: "j7n Zero-Trust SSO",
     OIDC_SIGNING_PRIVATE_JWK: JSON.stringify(privJwk),
     OIDC_SIGNING_PUBLIC_JWK: JSON.stringify(pubJwk),
@@ -222,14 +222,14 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
   it("serves discovery, JWKS, static assets, and security headers", async () => {
     const { env } = await createTestHarness();
     const discRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/.well-known/openid-configuration"),
+      new Request("https://auth.example.org/.well-known/openid-configuration"),
       env,
     );
     assert.equal(discRes.status, 200);
     assert.equal(discRes.headers.get("Strict-Transport-Security"), "max-age=31536000; includeSubDomains");
     assert.equal(discRes.headers.get("X-Content-Type-Options"), "nosniff");
     const disc = (await discRes.json()) as Record<string, unknown>;
-    assert.equal(disc.issuer, "https://auth.j7n.moe");
+    assert.equal(disc.issuer, "https://auth.example.org");
     assert.deepEqual(disc.id_token_signing_alg_values_supported, ["ES256"]);
     assert.deepEqual(disc.code_challenge_methods_supported, ["S256"]);
     assert.deepEqual(disc.token_endpoint_auth_methods_supported, [
@@ -237,13 +237,13 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
       "client_secret_post",
       "none",
     ]);
-    assert.equal(disc.device_authorization_endpoint, "https://auth.j7n.moe/oauth2/device_authorization");
+    assert.equal(disc.device_authorization_endpoint, "https://auth.example.org/oauth2/device_authorization");
     assert.ok((disc.grant_types_supported as string[]).includes("urn:ietf:params:oauth:grant-type:device_code"));
     assert.ok((disc.scopes_supported as string[]).includes("ssh:sign"));
     assert.ok((disc.claims_supported as string[]).includes("groups"));
     assert.ok((disc.claims_supported as string[]).includes("amr"));
 
-    const jwksRes = await worker.fetch(new Request("https://auth.j7n.moe/.well-known/jwks.json"), env);
+    const jwksRes = await worker.fetch(new Request("https://auth.example.org/.well-known/jwks.json"), env);
     assert.equal(jwksRes.status, 200);
     assert.equal(jwksRes.headers.get("Cache-Control"), "public, max-age=300");
     const jwks = (await jwksRes.json()) as { keys: EcJwk[] };
@@ -252,15 +252,15 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
     assert.equal(jwks.keys[0]?.use, "sig");
     assert.equal(jwks.keys[0]?.d, undefined);
 
-    const jsRes = await worker.fetch(new Request("https://auth.j7n.moe/static/auth.js"), env);
+    const jsRes = await worker.fetch(new Request("https://auth.example.org/static/auth.js"), env);
     assert.equal(jsRes.status, 200);
     assert.ok(jsRes.headers.get("Content-Type")?.includes("javascript"));
 
-    const cssRes = await worker.fetch(new Request("https://auth.j7n.moe/static/auth.css"), env);
+    const cssRes = await worker.fetch(new Request("https://auth.example.org/static/auth.css"), env);
     assert.equal(cssRes.status, 200);
     assert.ok(cssRes.headers.get("Content-Type")?.includes("text/css"));
 
-    const homeRes = await worker.fetch(new Request("https://auth.j7n.moe/"), env);
+    const homeRes = await worker.fetch(new Request("https://auth.example.org/"), env);
     assert.equal(homeRes.status, 200);
     const csp = homeRes.headers.get("Content-Security-Policy") ?? "";
     assert.ok(csp.includes("script-src 'self'"));
@@ -274,7 +274,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
 
     // Admin auth rejected without valid token
     const unauthAdmin = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/admin/users"),
+      new Request("https://auth.example.org/api/admin/users"),
       env,
     );
     assert.equal(unauthAdmin.status, 401);
@@ -282,7 +282,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
     // Create OIDC client via admin API
     const redirectUri = "https://tianshome.cloudflareaccess.com/cdn-cgi/access/callback";
     const createClientRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/admin/clients", {
+      new Request("https://auth.example.org/api/admin/clients", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${adminToken}`,
@@ -302,7 +302,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
 
     // Create user with groups
     const createUserRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/admin/users", {
+      new Request("https://auth.example.org/api/admin/users", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${adminToken}`,
@@ -333,14 +333,14 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
 
     // Test invalid invite token -> 403
     const badInvite = await worker.fetch(
-      new Request("https://auth.j7n.moe/enroll?token=invalid"),
+      new Request("https://auth.example.org/enroll?token=invalid"),
       env,
     );
     assert.equal(badInvite.status, 403);
 
     // Create valid single-use invite token
     const inviteRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/admin/invites", {
+      new Request("https://auth.example.org/api/admin/invites", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${adminToken}`,
@@ -379,7 +379,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
       code_challenge_method: "S256",
     });
     const enrollAuthz = await worker.fetch(
-      new Request(`https://auth.j7n.moe/oauth2/authorize?${authParams.toString()}`, {
+      new Request(`https://auth.example.org/oauth2/authorize?${authParams.toString()}`, {
         headers: { Cookie: cookieHeader(enrollJar) },
       }),
       env,
@@ -389,7 +389,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
     // Reject unregistered redirect_uri and invalid client_id
     const badRedir = await worker.fetch(
       new Request(
-        `https://auth.j7n.moe/oauth2/authorize?client_id=cloudflare-access-tianshome&redirect_uri=https://evil.example/cb&response_type=code&scope=openid`,
+        `https://auth.example.org/oauth2/authorize?client_id=cloudflare-access-tianshome&redirect_uri=https://evil.example/cb&response_type=code&scope=openid`,
       ),
       env,
     );
@@ -398,7 +398,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
     // Get login page + CSRF cookie
     let jar: Record<string, string> = {};
     const loginPage = await worker.fetch(
-      new Request(`https://auth.j7n.moe/oauth2/authorize?${authParams.toString()}`),
+      new Request(`https://auth.example.org/oauth2/authorize?${authParams.toString()}`),
       env,
     );
     assert.equal(loginPage.status, 200);
@@ -408,7 +408,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
 
     // Missing CSRF token -> 403
     const noCsrf = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/auth/totp/verify", {
+      new Request("https://auth.example.org/api/auth/totp/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json", Cookie: cookieHeader(jar) },
         body: JSON.stringify({ identifier: "admin@j7n.moe", password, code: "123456" }),
@@ -420,7 +420,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
     // Login with password + TOTP
     const code = await computeTotp(totpSecretBytes, Date.now(), 30, 6, "SHA-1");
     const loginRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/auth/totp/verify", {
+      new Request("https://auth.example.org/api/auth/totp/verify", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -442,7 +442,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
 
     // Replay same TOTP code -> 401 rejected!
     const replayTotp = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/auth/totp/verify", {
+      new Request("https://auth.example.org/api/auth/totp/verify", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -457,7 +457,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
 
     // Authorize with active SSO session -> 302 with code
     const authzRes = await worker.fetch(
-      new Request(`https://auth.j7n.moe/oauth2/authorize?${authParams.toString()}`, {
+      new Request(`https://auth.example.org/oauth2/authorize?${authParams.toString()}`, {
         headers: { Cookie: cookieHeader(jar) },
       }),
       env,
@@ -473,7 +473,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
     const basicHeader =
       "Basic " + btoa(`cloudflare-access-tianshome:${encodeURIComponent(clientSecret)}`);
     const tokenRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/token", {
+      new Request("https://auth.example.org/oauth2/token", {
         method: "POST",
         headers: {
           Authorization: basicHeader,
@@ -498,7 +498,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
     assert.equal(tokenBody.token_type, "Bearer");
 
     const verifiedId = await verifyJwtEs256(tokenBody.id_token, pubJwk, {
-      issuer: "https://auth.j7n.moe",
+      issuer: "https://auth.example.org",
       audience: "cloudflare-access-tianshome",
     });
     assert.equal(verifiedId.valid, true);
@@ -510,7 +510,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
 
     // Replay same authorization code -> 400 invalid_grant
     const replayCodeRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/token", {
+      new Request("https://auth.example.org/oauth2/token", {
         method: "POST",
         headers: {
           Authorization: basicHeader,
@@ -529,7 +529,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
 
     // UserInfo endpoint
     const uiRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/userinfo", {
+      new Request("https://auth.example.org/oauth2/userinfo", {
         headers: { Authorization: `Bearer ${tokenBody.access_token}` },
       }),
       env,
@@ -542,14 +542,14 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
 
     // Also verify client_secret_post works & wrong PKCE verifier fails
     const authzRes2 = await worker.fetch(
-      new Request(`https://auth.j7n.moe/oauth2/authorize?${authParams.toString()}`, {
+      new Request(`https://auth.example.org/oauth2/authorize?${authParams.toString()}`, {
         headers: { Cookie: cookieHeader(jar) },
       }),
       env,
     );
     const authCode2 = new URL(authzRes2.headers.get("Location") ?? "").searchParams.get("code") ?? "";
     const badPkceRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/token", {
+      new Request("https://auth.example.org/oauth2/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
@@ -567,14 +567,14 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
 
     // Valid client_secret_post succeeds
     const authzRes3 = await worker.fetch(
-      new Request(`https://auth.j7n.moe/oauth2/authorize?${authParams.toString()}`, {
+      new Request(`https://auth.example.org/oauth2/authorize?${authParams.toString()}`, {
         headers: { Cookie: cookieHeader(jar) },
       }),
       env,
     );
     const authCode3 = new URL(authzRes3.headers.get("Location") ?? "").searchParams.get("code") ?? "";
     const postRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/token", {
+      new Request("https://auth.example.org/oauth2/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
@@ -592,7 +592,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
 
     // Account TOTP begin + confirm issues 8 recovery codes and works for login once
     const beginRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/account/totp/begin", {
+      new Request("https://auth.example.org/api/account/totp/begin", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -614,7 +614,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
 
     const confirmCode = await computeTotp(base32Decode(beginData.secretBase32), Date.now(), 30, 6);
     const confirmRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/account/totp/confirm", {
+      new Request("https://auth.example.org/api/account/totp/confirm", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -632,7 +632,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
     // Login with single-use recovery code succeeds once, replay fails
     const rc = confirmData.recoveryCodes[0] ?? "";
     const rcLogin = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/auth/totp/verify", {
+      new Request("https://auth.example.org/api/auth/totp/verify", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -645,7 +645,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
     );
     assert.equal(rcLogin.status, 200);
     const rcReplay = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/auth/totp/verify", {
+      new Request("https://auth.example.org/api/auth/totp/verify", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -676,7 +676,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
       .bind(userId, "admin@j7n.moe", "jacob", "Jacob", await hashPassword("ValidPassphrase!2026"), now, now)
       .run();
 
-    const page = await worker.fetch(new Request("https://auth.j7n.moe/login"), env);
+    const page = await worker.fetch(new Request("https://auth.example.org/login"), env);
     const jar = mergeCookies({}, page);
     const csrf = jar["__Host-csrf"] ?? "";
 
@@ -684,7 +684,7 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
     for (let i = 0; i < 6; i++) {
       const identifier = i % 2 === 0 ? "admin@j7n.moe" : "jacob";
       const res = await worker.fetch(
-        new Request("https://auth.j7n.moe/api/auth/totp/verify", {
+        new Request("https://auth.example.org/api/auth/totp/verify", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",

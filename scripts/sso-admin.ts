@@ -1,8 +1,28 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import { resolve } from "node:path";
 
-const DEFAULT_BASE_URL = process.env.SSO_BASE_URL ?? "https://auth.j7n.moe";
+function resolveDefaultBaseUrl(): string {
+  if (process.env.SSO_BASE_URL?.trim()) {
+    return process.env.SSO_BASE_URL.trim().replace(/\/+$/, "");
+  }
+  const localConfigPath = new URL("../infra/local.config.json", import.meta.url);
+  if (existsSync(localConfigPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(localConfigPath, "utf8")) as {
+        idpBaseUrl?: unknown;
+      };
+      if (typeof parsed.idpBaseUrl === "string" && parsed.idpBaseUrl.trim().length > 0) {
+        return parsed.idpBaseUrl.trim().replace(/\/+$/, "");
+      }
+    } catch {
+      // Fall through to default placeholder URL.
+    }
+  }
+  return "https://auth.example.org";
+}
+
+const DEFAULT_BASE_URL = resolveDefaultBaseUrl();
 const DEFAULT_TOKEN_PATH = resolve(
   process.cwd(),
   process.env.SSO_ADMIN_TOKEN_FILE ?? ".secrets/admin-api-token.txt",

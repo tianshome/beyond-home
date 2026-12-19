@@ -1,4 +1,4 @@
-module j7n-ssh-agent
+module beyond-home-ssh-agent
 
 go 1.24.0
 

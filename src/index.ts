@@ -293,8 +293,8 @@ function sanitizeOptionalReturnTo(raw: unknown): string | undefined {
     return undefined;
   }
   try {
-    const parsed = new URL(trimmed, "https://auth.j7n.moe");
-    if (parsed.origin !== "https://auth.j7n.moe") return undefined;
+    const parsed = new URL(trimmed, "https://auth.example.org");
+    if (parsed.origin !== "https://auth.example.org") return undefined;
     return `${parsed.pathname}${parsed.search}${parsed.hash}`;
   } catch {
     return undefined;

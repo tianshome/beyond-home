@@ -35,16 +35,16 @@ jobs:
           npm exec --yes --package=typescript@6.0.2 -- tsc --noEmit
           npm test
 
-      - name: Test and build j7n-ssh-agent
+      - name: Test and build beyond-home-ssh-agent
         run: |
           cd agent
           go test -v ./...
-          SKIP_LOCAL_ASSETS=1 ./build.sh
+          ./build.sh
 
-      - name: Upload j7n-ssh-agent artifacts
+      - name: Upload beyond-home-ssh-agent artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: j7n-ssh-agent-dist
+          name: beyond-home-ssh-agent-dist
           path: |
             agent/dist/*
             scripts/install.sh

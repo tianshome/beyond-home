@@ -91,7 +91,7 @@ describe("crypto helpers", () => {
     const now = Math.floor(Date.now() / 1000);
     const token = await signJwtEs256(
       {
-        iss: "https://auth.j7n.moe",
+        iss: "https://auth.example.org",
         sub: "user-1",
         aud: "cloudflare-access-tianshome",
         iat: now,
@@ -101,7 +101,7 @@ describe("crypto helpers", () => {
       privJwk,
     );
     const ok = await verifyJwtEs256(token, normalized, {
-      issuer: "https://auth.j7n.moe",
+      issuer: "https://auth.example.org",
       audience: "cloudflare-access-tianshome",
       nowSeconds: now,
     });

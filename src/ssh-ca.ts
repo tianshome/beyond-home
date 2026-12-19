@@ -8,7 +8,7 @@ export const SSH_CERT_MIN_TTL_SECONDS = 60;
 export const SSH_CERT_MAX_TTL_SECONDS = 43_200;
 export const SSH_AGENT_CERT_TTL_SECONDS = 120;
 export const SSH_AGENT_SESSION_TTL_SECONDS = 300;
-export const SSH_CA_COMMENT = "j7n-ssh-user-ca@auth.j7n.moe";
+export const SSH_CA_COMMENT = "j7n-ssh-user-ca@auth.example.org";
 export const SSH_FRESH_MFA_SECONDS = 3600;
 
 const PRINCIPAL_RE = /^[a-zA-Z0-9._-]{1,64}$/;

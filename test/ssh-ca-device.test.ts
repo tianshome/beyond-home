@@ -306,8 +306,8 @@ async function createSshTestHarness() {
   const env: Env = {
     DB: db,
     AUTH_COORDINATOR: coord,
-    ISSUER_URL: "https://auth.j7n.moe",
-    RP_ID: "auth.j7n.moe",
+    ISSUER_URL: "https://auth.example.org",
+    RP_ID: "auth.example.org",
     RP_NAME: "j7n Zero-Trust SSO",
     OIDC_SIGNING_PRIVATE_JWK: JSON.stringify(privJwk),
     OIDC_SIGNING_PUBLIC_JWK: JSON.stringify(pubJwk),
@@ -345,7 +345,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Seed admin user with password + TOTP
     const createRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/admin/users", {
+      new Request("https://auth.example.org/api/admin/users", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${adminToken}`,
@@ -370,7 +370,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Reject unknown/confidential client and invalid scope
     const badClient = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/device_authorization", {
+      new Request("https://auth.example.org/oauth2/device_authorization", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ client_id: "unknown" }).toString(),
@@ -381,7 +381,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Start device authorization for public CLI client j7n-ssh-cli
     const startRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/device_authorization", {
+      new Request("https://auth.example.org/oauth2/device_authorization", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
@@ -403,7 +403,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
     assert.match(dev.user_code, /^[BCDFGHJKLMNPQRSTVWXZ23456789]{4}-[BCDFGHJKLMNPQRSTVWXZ23456789]{4}$/);
     assert.equal(dev.expires_in, 300);
     assert.equal(dev.interval, 5);
-    assert.equal(dev.verification_uri, "https://auth.j7n.moe/device");
+    assert.equal(dev.verification_uri, "https://auth.example.org/device");
     assert.ok(dev.verification_uri_complete.includes(encodeURIComponent(dev.user_code)));
 
     // First poll -> authorization_pending
@@ -413,7 +413,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
       client_id: "j7n-ssh-cli",
     }).toString();
     const poll1 = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/token", {
+      new Request("https://auth.example.org/oauth2/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: pollBody,
@@ -425,7 +425,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Immediate second poll -> slow_down
     const poll2 = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/token", {
+      new Request("https://auth.example.org/oauth2/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: pollBody,
@@ -448,7 +448,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Open-redirect rejection on /login?return_to=https://evil.example
     const evilLogin = await worker.fetch(
-      new Request("https://auth.j7n.moe/login?return_to=https://evil.example/steal"),
+      new Request("https://auth.example.org/login?return_to=https://evil.example/steal"),
       env,
     );
     assert.equal(evilLogin.status, 200);
@@ -460,7 +460,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
     // Authenticate with TOTP and verify evil returnTo becomes /account
     const code1 = await computeTotp(totpSeed, Date.now(), 30, 6);
     const loginRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/auth/totp/verify", {
+      new Request("https://auth.example.org/api/auth/totp/verify", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -483,7 +483,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Also verify valid relative returnTo passes through
     const devLoginPage = await worker.fetch(
-      new Request(`https://auth.j7n.moe/login?return_to=${encodeURIComponent(`/device?code=${dev.user_code}`)}`),
+      new Request(`https://auth.example.org/login?return_to=${encodeURIComponent(`/device?code=${dev.user_code}`)}`),
       env,
     );
     assert.ok((await devLoginPage.text()).includes(`data-return-to="/device?code=${dev.user_code}"`));
@@ -501,7 +501,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // CSRF required on /api/device/approve
     const noCsrfApprove = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/device/approve", {
+      new Request("https://auth.example.org/api/device/approve", {
         method: "POST",
         headers: { "Content-Type": "application/json", Cookie: cookieHeader(jar) },
         body: JSON.stringify({ userCode: dev.user_code }),
@@ -512,7 +512,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Approve device code
     const approveRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/device/approve", {
+      new Request("https://auth.example.org/api/device/approve", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -533,7 +533,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Poll returns access_token + id_token
     const tokRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/token", {
+      new Request("https://auth.example.org/oauth2/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: pollBody,
@@ -550,7 +550,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
     assert.equal(tokBody.expires_in, 600);
     assert.ok(tokBody.scope.includes("ssh:sign"));
     const verified = await verifyJwtEs256(tokBody.id_token, pubJwk, {
-      issuer: "https://auth.j7n.moe",
+      issuer: "https://auth.example.org",
       audience: "j7n-ssh-cli",
     });
     assert.equal(verified.valid, true);
@@ -558,7 +558,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Replay consumed device code -> invalid_grant
     const replayRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/token", {
+      new Request("https://auth.example.org/oauth2/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: pollBody,
@@ -570,7 +570,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Denied flow
     const denyStart = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/device_authorization", {
+      new Request("https://auth.example.org/oauth2/device_authorization", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ client_id: "j7n-ssh-cli" }).toString(),
@@ -579,7 +579,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
     );
     const devDeny = (await denyStart.json()) as { device_code: string; user_code: string };
     const denyRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/device/deny", {
+      new Request("https://auth.example.org/api/device/deny", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -592,7 +592,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
     );
     assert.equal(denyRes.status, 200);
     const denyPoll = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/token", {
+      new Request("https://auth.example.org/oauth2/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
@@ -608,7 +608,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Expired flow
     const expStart = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/device_authorization", {
+      new Request("https://auth.example.org/oauth2/device_authorization", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ client_id: "j7n-ssh-cli" }).toString(),
@@ -621,7 +621,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
       .bind(Math.floor(Date.now() / 1000) - 10, await sha256Hex(normalizeUserCode(devExp.user_code)))
       .run();
     const expPoll = await worker.fetch(
-      new Request("https://auth.j7n.moe/oauth2/token", {
+      new Request("https://auth.example.org/oauth2/token", {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
@@ -641,7 +641,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
       .bind(Math.floor(Date.now() / 1000) - 7200, userId)
       .run();
     const staleDev = await worker.fetch(
-      new Request("https://auth.j7n.moe/device", { headers: { Cookie: cookieHeader(jar) } }),
+      new Request("https://auth.example.org/device", { headers: { Cookie: cookieHeader(jar) } }),
       env,
     );
     assert.equal(staleDev.status, 302);
@@ -655,7 +655,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
     const expectedCaFp = await computeOpenSshFingerprint(sshPubRaw);
 
     // GET /api/ssh/ca.pub
-    const caRes = await worker.fetch(new Request("https://auth.j7n.moe/api/ssh/ca.pub"), env);
+    const caRes = await worker.fetch(new Request("https://auth.example.org/api/ssh/ca.pub"), env);
     assert.equal(caRes.status, 200);
     assert.ok((caRes.headers.get("Content-Type") ?? "").startsWith("text/plain"));
     const caPubText = await caRes.text();
@@ -663,7 +663,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Create admin & non-admin users
     const adminUserRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/admin/users", {
+      new Request("https://auth.example.org/api/admin/users", {
         method: "POST",
         headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -678,7 +678,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
     const { id: adminUserId } = (await adminUserRes.json()) as { id: string };
 
     const guestUserRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/admin/users", {
+      new Request("https://auth.example.org/api/admin/users", {
         method: "POST",
         headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -694,7 +694,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Mint admin SSH cert via admin API & validate with ssh-keygen -L -f
     const mintRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/admin/ssh/mint", {
+      new Request("https://auth.example.org/api/admin/ssh/mint", {
         method: "POST",
         headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -758,7 +758,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
         .run();
 
       const denyRootRes = await worker.fetch(
-        new Request("https://auth.j7n.moe/api/ssh/sign", {
+        new Request("https://auth.example.org/api/ssh/sign", {
           method: "POST",
           headers: {
             Authorization: `Bearer ${guestToken}`,
@@ -771,7 +771,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
       assert.equal(denyRootRes.status, 403);
 
       const guestSignRes = await worker.fetch(
-        new Request("https://auth.j7n.moe/api/ssh/sign", {
+        new Request("https://auth.example.org/api/ssh/sign", {
           method: "POST",
           headers: {
             Authorization: `Bearer ${guestToken}`,
@@ -823,7 +823,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
       )
       .run();
     const stalePortalSign = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/account/ssh/sign", {
+      new Request("https://auth.example.org/api/account/ssh/sign", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -838,7 +838,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
 
     // Revoke serial 1 and confirm in /api/ssh/revoked-serials & /api/admin/ssh/certs
     const revRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/admin/ssh/revoke", {
+      new Request("https://auth.example.org/api/admin/ssh/revoke", {
         method: "POST",
         headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({ serial: 1, reason: "test_complete" }),
@@ -848,7 +848,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
     assert.equal(revRes.status, 200);
 
     const revListRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/revoked-serials"),
+      new Request("https://auth.example.org/api/ssh/revoked-serials"),
       env,
     );
     assert.equal(revListRes.status, 200);
@@ -856,7 +856,7 @@ describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
     assert.deepEqual(revList.revokedSerials, [1]);
 
     const listRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/admin/ssh/certs", {
+      new Request("https://auth.example.org/api/admin/ssh/certs", {
         headers: { Authorization: `Bearer ${adminToken}` },
       }),
       env,
@@ -897,7 +897,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
     // 503 when SSH_AGENT_TOKEN_HASH is unset
     const unconfEnv: Env = { ...env, SSH_AGENT_TOKEN_HASH: undefined };
     const unconfRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/agent/session", {
+      new Request("https://auth.example.org/api/ssh/agent/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
@@ -908,7 +908,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
 
     // 401 on missing/wrong bearer
     const noAuthRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/agent/session", {
+      new Request("https://auth.example.org/api/ssh/agent/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
@@ -918,7 +918,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
     assert.equal(noAuthRes.status, 401);
 
     const badAuthRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/agent/session", {
+      new Request("https://auth.example.org/api/ssh/agent/session", {
         method: "POST",
         headers: { Authorization: "Bearer wrong-token", "Content-Type": "application/json" },
         body: JSON.stringify({}),
@@ -929,7 +929,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
 
     // Create admin user & fresh trusted MFA session
     const adminCreate = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/admin/users", {
+      new Request("https://auth.example.org/api/admin/users", {
         method: "POST",
         headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -962,7 +962,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
 
     // Start router agent session
     const createSessRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/agent/session", {
+      new Request("https://auth.example.org/api/ssh/agent/session", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${sshAgentToken}`,
@@ -986,12 +986,12 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
       expiresIn: number;
     };
     assert.match(created.code, /^[BCDFGHJKLMNPQRSTVWXZ23456789]{4}-[BCDFGHJKLMNPQRSTVWXZ23456789]{4}$/);
-    assert.equal(created.url, `https://auth.j7n.moe/ssh/${created.code}`);
+    assert.equal(created.url, `https://auth.example.org/ssh/${created.code}`);
     assert.equal(created.expiresIn, 300);
 
     // GET /ssh/:code redirects when unauthenticated
     const unauthPageRes = await worker.fetch(
-      new Request(`https://auth.j7n.moe/ssh/${created.code}`),
+      new Request(`https://auth.example.org/ssh/${created.code}`),
       env,
     );
     assert.equal(unauthPageRes.status, 302);
@@ -1002,7 +1002,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
 
     // GET /ssh/:code shows router/account/IP mismatch warning for authenticated browser
     const pageRes = await worker.fetch(
-      new Request(`https://auth.j7n.moe/ssh/${created.code}`, {
+      new Request(`https://auth.example.org/ssh/${created.code}`, {
         headers: {
           "cf-connecting-ip": "203.0.113.99",
           Cookie: `__Host-sso_sess=${encodeURIComponent(adminSess)}; __Host-csrf=${encodeURIComponent(csrf)}`,
@@ -1020,7 +1020,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
     // Launch concurrent waitSshSession (5s max) WITHOUT awaiting yet
     const waitStart = Date.now();
     const waitPromise = worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/agent/wait", {
+      new Request("https://auth.example.org/api/ssh/agent/wait", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${sshAgentToken}`,
@@ -1039,7 +1039,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
     await new Promise((r) => setTimeout(r, 25));
 
     const approveRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/web/approve", {
+      new Request("https://auth.example.org/api/ssh/web/approve", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1086,7 +1086,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
 
     // Second wait call must NOT re-consume certificate
     const replayWait = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/agent/wait", {
+      new Request("https://auth.example.org/api/ssh/agent/wait", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${sshAgentToken}`,
@@ -1107,7 +1107,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
     const { db, env, adminToken, sshAgentToken, userPubOpenSsh } = await createSshTestHarness();
 
     const guestCreate = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/admin/users", {
+      new Request("https://auth.example.org/api/admin/users", {
         method: "POST",
         headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1139,7 +1139,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
 
     // Session targeting root
     const rootSessRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/agent/session", {
+      new Request("https://auth.example.org/api/ssh/agent/session", {
         method: "POST",
         headers: { Authorization: `Bearer ${sshAgentToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1156,14 +1156,14 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
 
     // Untrusted OTC session redirected on GET /ssh/:code and 403 on POST /api/ssh/web/approve
     const otcGet = await worker.fetch(
-      new Request(`https://auth.j7n.moe/ssh/${rootSess.code}`, {
+      new Request(`https://auth.example.org/ssh/${rootSess.code}`, {
         headers: { Cookie: `__Host-sso_sess=${encodeURIComponent(otcSess)}` },
       }),
       env,
     );
     assert.equal(otcGet.status, 302);
     const otcPost = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/web/approve", {
+      new Request("https://auth.example.org/api/ssh/web/approve", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1178,7 +1178,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
 
     // Non-admin guest cannot approve root
     const guestRootApprove = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/web/approve", {
+      new Request("https://auth.example.org/api/ssh/web/approve", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1193,7 +1193,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
 
     // Non-admin guest CAN approve ubuntu
     const ubuntuSessRes = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/agent/session", {
+      new Request("https://auth.example.org/api/ssh/agent/session", {
         method: "POST",
         headers: { Authorization: `Bearer ${sshAgentToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1208,7 +1208,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
     );
     const ubuntuSess = (await ubuntuSessRes.json()) as { code: string; pollToken: string };
     const guestUbuntuApprove = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/web/approve", {
+      new Request("https://auth.example.org/api/ssh/web/approve", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1221,7 +1221,7 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
     );
     assert.equal(guestUbuntuApprove.status, 200);
     const ubuntuWait = await worker.fetch(
-      new Request("https://auth.j7n.moe/api/ssh/agent/wait", {
+      new Request("https://auth.example.org/api/ssh/agent/wait", {
         method: "POST",
         headers: { Authorization: `Bearer ${sshAgentToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({ code: ubuntuSess.code, pollToken: ubuntuSess.pollToken, waitMs: 0 }),

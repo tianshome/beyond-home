@@ -20,7 +20,36 @@ function resolveD1DatabaseId(): string | undefined {
   return undefined;
 }
 
+function resolveIdpConfig(): { idpDomain: string; idpBaseUrl: string } {
+  let localDomain: string | undefined;
+  let localBaseUrl: string | undefined;
+  const localConfigPath = new URL("./infra/local.config.json", import.meta.url);
+  if (existsSync(localConfigPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(localConfigPath, "utf8")) as {
+        idpDomain?: unknown;
+        idpBaseUrl?: unknown;
+      };
+      if (typeof parsed.idpDomain === "string" && parsed.idpDomain.trim().length > 0) {
+        localDomain = parsed.idpDomain.trim();
+      }
+      if (typeof parsed.idpBaseUrl === "string" && parsed.idpBaseUrl.trim().length > 0) {
+        localBaseUrl = parsed.idpBaseUrl.trim().replace(/\/+$/, "");
+      }
+    } catch {
+      // Fall through to defaults if local.config.json is malformed.
+    }
+  }
+  const idpDomain = process.env.SSO_IDP_DOMAIN?.trim() || localDomain || "auth.example.org";
+  const idpBaseUrl =
+    process.env.SSO_ISSUER_URL?.trim().replace(/\/+$/, "") ||
+    localBaseUrl ||
+    `https://${idpDomain}`;
+  return { idpDomain, idpBaseUrl };
+}
+
 const d1DatabaseId = resolveD1DatabaseId();
+const { idpDomain, idpBaseUrl } = resolveIdpConfig();
 
 export default defineConfig({
   worker: {
@@ -28,7 +57,7 @@ export default defineConfig({
     entrypoint: "./src/index.ts",
     compatibilityDate: "2026-12-19",
     compatibilityFlags: ["nodejs_compat", "webcrypto_ed25519_spec_verify"],
-    domains: ["auth.j7n.moe"],
+    domains: [idpDomain],
     workersDev: false,
     observability: {
       enabled: true,
@@ -51,8 +80,8 @@ export default defineConfig({
         worker: "j7n-sso-idp",
         exportName: "AuthCoordinator",
       }),
-      ISSUER_URL: bindings.text("https://auth.j7n.moe"),
-      RP_ID: bindings.text("auth.j7n.moe"),
+      ISSUER_URL: bindings.text(idpBaseUrl),
+      RP_ID: bindings.text(idpDomain),
       RP_NAME: bindings.text("j7n Zero-Trust SSO"),
       OIDC_SIGNING_PRIVATE_JWK: bindings.secret(),
       OIDC_SIGNING_PUBLIC_JWK: bindings.secret(),

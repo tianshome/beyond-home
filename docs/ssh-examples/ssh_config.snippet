@@ -3,7 +3,7 @@
 
 # ---------------------------------------------------------------------------
 # 1) Root-controlled Ubuntu servers & routers over direct IPv6 / WireGuard
-#    Pattern 2B: Workers-native short-lived OpenSSH User CA (auth.j7n.moe)
+#    Pattern 2B: Workers-native short-lived OpenSSH User CA (auth.example.org)
 # ---------------------------------------------------------------------------
 Host yngp2 mtrl2 mtrl6 akld1
     User ubuntu
@@ -20,10 +20,10 @@ Host yngp2 mtrl2 mtrl6 akld1
 
 # ---------------------------------------------------------------------------
 # 2) Non-root shared HPC compute node (Slurm job + FreeIPA sss_ssh_authorizedkeys)
-#    Outer gate: Cloudflare Access (j7n.me Internal Sites -> auth.j7n.moe)
+#    Outer gate: Cloudflare Access (j7n.me Internal Sites -> auth.example.org)
 #    Inner auth: FreeIPA-registered SSH key (prefer ed25519-sk if cluster allows)
 # ---------------------------------------------------------------------------
-# Option A (interactive browser Passkey / FIDO U2F / TOTP via auth.j7n.moe):
+# Option A (interactive browser Passkey / FIDO U2F / TOTP via auth.example.org):
 Host mila-compute
     HostName mila-cluster-compute-node-ssh.j7n.me
     User <MILA_POSIX_USER>

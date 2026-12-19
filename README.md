@@ -1,12 +1,12 @@
 # beyond-home
 
-Zero-trust BeyondCorp-inspired SSO Identity Provider for Cloudflare Access reverse proxies and SSH, built on Cloudflare Workers, D1, and SQLite-backed Durable Objects, plus a zero-client-binary Go SSH approval gateway (`j7n-ssh-agent`).
+Zero-trust BeyondCorp-inspired SSO Identity Provider for Cloudflare Access reverse proxies and SSH, built on Cloudflare Workers, D1, and SQLite-backed Durable Objects, plus a zero-client-binary Go SSH approval gateway (`beyond-home-ssh-agent`).
 
 ## Architecture Overview
 
 - **OIDC 1.0 + MFA Identity Provider (`src/`, `migrations/`)**: Serverless Cloudflare Worker (`j7n-sso-idp`) with ES256 signing keys, PKCE `S256`, discoverable Passkeys, FIDO U2F security keys, TOTP + single-use recovery codes, and temporary one-time login codes (OTCs) for untrusted devices.
 - **Ed25519 OpenSSH User CA (`src/ssh-ca.ts`, `scripts/j7n-ssh.ts`)**: Issues short-lived OpenSSH user certificates (`ssh-ed25519-cert-v01@openssh.com`) with strict principal authorization, RFC 8628 device flow, and certificate revocation tracking.
-- **Zero-Client-Binary SSH Gateway (`agent/`)**: Static Go daemon (`j7n-ssh-agent`) running alongside OpenSSH `sshd` (default TCP `:2222` -> `127.0.0.1:22`). Displays an approval URL and pure-Go ANSI QR code inside the SSH session (or on stderr for non-PTY `scp`/`sftp`/`exec` commands), waits for browser MFA approval via Durable Object long-polling, authenticates to local `sshd` with a single-session 120s ephemeral Ed25519 certificate, and bridges channels transparently while keeping port `22` and existing `authorized_keys` untouched.
+- **Zero-Client-Binary SSH Gateway (`agent/`)**: Static Go daemon (`beyond-home-ssh-agent`) running alongside OpenSSH `sshd` (default TCP `:2222` -> `127.0.0.1:22`). Displays an approval URL and pure-Go ANSI QR code inside the SSH session (or on stderr for non-PTY `scp`/`sftp`/`exec` commands), waits for browser MFA approval via Durable Object long-polling, authenticates to local `sshd` with a single-session 120s ephemeral Ed25519 certificate, and bridges channels transparently while keeping port `22` and existing `authorized_keys` untouched.
 
 ## One-Line SSH Agent Install & Uninstall
 
@@ -18,7 +18,7 @@ Pre-built static Linux binaries (`amd64`, `arm64`, `armv7`, `riscv64`) and `SHA2
 curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | sudo bash
 ```
 
-Re-running on a host that already has `/etc/j7n-ssh-agent/agent.env` upgrades the binary in place without re-prompting for the token.
+Re-running on a host that already has `/etc/beyond-home-ssh-agent/agent.env` upgrades the binary in place while reusing the saved IdP URL and token without re-prompting.
 
 ### Install (non-interactive)
 
@@ -43,17 +43,17 @@ curl -fsSL https://github.com/tianshome/beyond-home/releases/latest/download/ins
 curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | \
   sudo bash -s -- \
     --token "<SSH_AGENT_TOKEN>" \
-    --idp-url https://auth.j7n.moe \
+    --idp-url https://auth.example.org \
     --listen :2222 \
     --upstream 127.0.0.1:22 \
     --router-name my-host \
     --allowed-users root,ubuntu \
-    --version v0.1.0
+    --version v0.2.0
 ```
 
 Useful flags:
 - `--token-file <path>`: read `SSH_AGENT_TOKEN` from a file instead of CLI/env
-- `--no-ssh-ca`: skip configuring `/etc/ssh/sshd_config.d/45-j7n-ca.conf`, `/etc/ssh/j7n_user_ca.pub`, and `/etc/ssh/auth_principals/*`
+- `--no-ssh-ca`: skip configuring `/etc/ssh/sshd_config.d/45-beyond-home-ca.conf`, `/etc/ssh/beyond_home_user_ca.pub`, and `/etc/ssh/auth_principals/*`
 - `--ca-pubkey-file <path>`: use a local Ed25519 CA public key file instead of fetching `${IDP_URL}/api/ssh/ca.pub`
 - `--build-from-source`: compile from the GitHub source archive locally (requires Go)
 - `--binary <path>`: install from a local binary
@@ -63,29 +63,29 @@ Useful flags:
 
 ### Uninstall
 
-Remove the `j7n-ssh-agent` systemd unit, binary, and `/etc/j7n-ssh-agent` token directory while leaving port `22` `sshd` and `/root/.ssh/authorized_keys` untouched:
+Remove the `beyond-home-ssh-agent` systemd unit, binary, and `/etc/beyond-home-ssh-agent` token directory while leaving port `22` `sshd` and `/root/.ssh/authorized_keys` untouched:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | \
   sudo bash -s -- --uninstall
 ```
 
-Add `--purge` to also remove the OpenSSH User CA configuration (`/etc/ssh/sshd_config.d/45-j7n-ca.conf`, `/etc/ssh/j7n_user_ca.pub`, and `/etc/ssh/auth_principals`, guarded by `sshd -t` rollback):
+Add `--purge` to also remove the OpenSSH User CA configuration (`/etc/ssh/sshd_config.d/45-beyond-home-ca.conf`, `/etc/ssh/beyond_home_user_ca.pub`, and `/etc/ssh/auth_principals`, guarded by `sshd -t` rollback):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | \
   sudo bash -s -- --uninstall --purge
 ```
 
-Add `--keep-config` with `--uninstall` to preserve `/etc/j7n-ssh-agent/agent.env`.
+Add `--keep-config` with `--uninstall` to preserve `/etc/beyond-home-ssh-agent/agent.env`.
 
 ## Repository Layout
 
 - `src/`: Cloudflare Worker HTTP routes, OIDC 1.0, WebAuthn/TOTP/OTC handlers, Durable Object coordinator, and Ed25519 SSH CA signing.
 - `migrations/`: D1 SQL migrations.
 - `test/`: Node 24 test suite (`node --test`).
-- `agent/`: Go `j7n-ssh-agent` daemon, ANSI QR encoder, unit tests, and cross-compilation `build.sh`.
-- `scripts/install.sh`: One-line Linux installer/upgrader/uninstaller for `j7n-ssh-agent`.
+- `agent/`: Go `beyond-home-ssh-agent` daemon, ANSI QR encoder, unit tests, and cross-compilation `build.sh`.
+- `scripts/install.sh`: One-line Linux installer/upgrader/uninstaller for `beyond-home-ssh-agent`.
 - `scripts/j7n-ssh.ts`: Ephemeral SSH certificate CLI (Node 24).
 - `scripts/sso-admin.ts`: Admin CLI for users, invites, OTCs, and SSH certificate revocation.
 - `infra/`: Cloudflare Access / tunnel / secret setup scripts (configured via gitignored `.env.local` and `infra/local.config.json`; see `.env.example` and `infra/local.config.example.json`).
@@ -101,7 +101,7 @@ Add `--keep-config` with `--uninstall` to preserve `/etc/j7n-ssh-agent/agent.env
    npm run typecheck
    npm test
    bash -n scripts/install.sh
-   (cd agent && go test -v ./... && SKIP_LOCAL_ASSETS=1 ./build.sh)
+   (cd agent && go test -v ./... && ./build.sh)
    ```
 3. Build and deploy the Worker:
    ```bash
@@ -109,11 +109,11 @@ Add `--keep-config` with `--uninstall` to preserve `/etc/j7n-ssh-agent/agent.env
    npm run deploy
    ```
 
-## Cutting a New `j7n-ssh-agent` Release
+## Cutting a New `beyond-home-ssh-agent` Release
 
 Tag a commit with `vX.Y.Z` and push the tag; `.github/workflows/release-ssh-agent.yml` runs tests, builds static Linux binaries (`amd64`, `arm64`, `armv7`, `riscv64`), copies `scripts/install.sh`, generates `SHA256SUMS`, and publishes them to the GitHub Release:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```

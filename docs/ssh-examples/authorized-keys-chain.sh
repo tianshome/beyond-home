@@ -53,7 +53,7 @@ fi
 
 # 3) Optional alternative (Pattern 3): HTTPS FIDO2 `ed25519-sk` key cache.
 #    Replace or supplement step 1 with a cron-synced local cache file
-#    (/var/cache/j7n-authkeys/<user>) so logins succeed even if auth.j7n.moe
+#    (/var/cache/j7n-authkeys/<user>) so logins succeed even if auth.example.org
 #    or WAN transit is unreachable.
 # CACHE_FILE="/var/cache/j7n-authkeys/${USER_NAME}"
 # if [ -f "${CACHE_FILE}" ]; then

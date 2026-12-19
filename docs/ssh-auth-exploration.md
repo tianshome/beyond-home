@@ -1,4 +1,4 @@
-# SSH Authentication Architecture Blueprint for `auth.j7n.moe`
+# SSH Authentication Architecture Blueprint for `auth.example.org`
 
 > **Status:** Exploration & Engineering Blueprint (no live Cloudflare, `src/**`, `infra/**`, or `~/.ssh/config` mutations performed)  
 > **Verified Against:** Live official documentation retrieved December 19, 2026 (Cloudflare One `.md` docs, Cloudflare Workers Web Crypto & compat flags, `openpubkey/opkssh`, `openpubkey/openpubkey v0.30.1`, OpenSSH `PROTOCOL.certkeys v1.19`)
@@ -7,7 +7,7 @@
 
 ## 1. Executive Summary & Live Environment Context
 
-Our self-hosted BeyondCorp Identity Provider at **`https://auth.j7n.moe`** (Cloudflare Workers `j7n-sso-idp`, `compatibilityDate: "2026-12-19"`, D1 `j7n-sso-db`, SQLite-backed Durable Objects `AUTH_COORDINATOR`) provides:
+Our self-hosted BeyondCorp Identity Provider at **`https://auth.example.org`** (Cloudflare Workers `j7n-sso-idp`, `compatibilityDate: "2026-12-19"`, D1 `j7n-sso-db`, SQLite-backed Durable Objects `AUTH_COORDINATOR`) provides:
 - **OIDC 1.0 Discovery & JWKS**: `/.well-known/openid-configuration`, `/.well-known/jwks.json` (`ES256` ECDSA P-256 signing key), `PKCE S256`, `client_secret_basic` & `client_secret_post`.
 - **Strong MFA**: Discoverable **Passkeys** (`uv` verified or step-up), **FIDO U2F** security keys (`allowCredentials` + `userVerification: "discouraged"`), and **TOTP** (AES-256-GCM at rest + single-use recovery codes).
 - **Custom Claims**: `groups`, `amr`, `preferred_username`, `email`, `email_verified`, `name`, `sub` (1h `id_token` TTL).
@@ -22,7 +22,7 @@ Local client baseline observed on this host (read-only):
 2. **Non-root shared HPC compute nodes** (`mila-cluster-compute-node-ssh.j7n.me` → `tcp://localhost:22`, `~/.ssh/config` `Host mila-compute` using `ProxyCommand /usr/local/bin/cloudflared access ssh --hostname %h`) running inside an unprivileged Slurm job where root `sshd_config` is controlled by cluster admins (`FreeIPA` + `/usr/bin/sss_ssh_authorizedkeys` + `pam_slurm_adopt.so`).
 
 **Bottom-line recommendation:**
-- **Root servers & routers:** Deploy **Pattern 2B (Workers-native Ed25519 OpenSSH User CA inside `auth.j7n.moe`)** for zero-tunnel direct IPv6/WireGuard SSH with 1h ephemeral certificates, keeping one offline FIDO2 `ed25519-sk` break-glass key. Layer **Pattern 1B (ZTIA)** selectively only on hosts where you specifically want Cloudflare HPKE-encrypted SSH command logging or zero inbound firewall rules.
+- **Root servers & routers:** Deploy **Pattern 2B (Workers-native Ed25519 OpenSSH User CA inside `auth.example.org`)** for zero-tunnel direct IPv6/WireGuard SSH with 1h ephemeral certificates, keeping one offline FIDO2 `ed25519-sk` break-glass key. Layer **Pattern 1B (ZTIA)** selectively only on hosts where you specifically want Cloudflare HPKE-encrypted SSH command logging or zero inbound firewall rules.
 - **Non-root `mila-compute` Slurm nodes:** Keep the **Cloudflare Access `*.j7n.me` outer gate** (with either interactive browser auth or a dedicated Service Token wrapper script) + **FreeIPA-managed hardware FIDO2 `ed25519-sk`** (or existing FreeIPA key if cluster policies restrict `-sk` keys) for inner SSH auth. Do **not** rely on Access short-lived SSH certs on Mila (you lack root to install `TrustedUserCAKeys`).
 
 ---
@@ -91,7 +91,7 @@ sequenceDiagram
     autonumber
     participant Client as SSH Client<br/>(cloudflared / WARP)
     participant Edge as Cloudflare Access /<br/>Gateway SSH Proxy
-    participant IdP as auth.j7n.moe<br/>(ES256 OIDC + Passkey/U2F)
+    participant IdP as auth.example.org<br/>(ES256 OIDC + Passkey/U2F)
     participant Tunnel as cloudflared Daemon<br/>(Server)
     participant SSHD as Target sshd<br/>(TrustedUserCAKeys /etc/ssh/ca.pub)
 
@@ -107,7 +107,7 @@ sequenceDiagram
         SSHD-->>Client: Authenticated if principal in auth_principals/%u
     else Pattern 1B: ZTIA (WARP + Gateway SSH Proxy)
         Client->>Edge: ssh ubuntu@target (intercepted by WARP -> TCP Proxy)
-        Note over Edge,IdP: Device already enrolled via auth.j7n.moe<br/>(optional independent FIDO2/PIV check)
+        Note over Edge,IdP: Device already enrolled via auth.example.org<br/>(optional independent FIDO2/PIV check)
         Edge->>Edge: Eval inline Access policy + connection_rules.ssh<br/>(usernames + capabilities + HPKE command log)
         Edge->>Edge: Mint ephemeral cert via gateway_ca<br/>(principal = requested POSIX user)
         Edge->>Tunnel: mlkem768x25519-sha256 proxied SSH
@@ -118,7 +118,7 @@ sequenceDiagram
 
 ### 2.4 Principal Mismatch Analysis & Custom OIDC Claims
 
-In **Pattern 1A** (legacy per-app CA), Cloudflare **always** sets the certificate's `valid principals` to the **lowercased email local-part** (e.g., `admin@j7n.moe` → principal `admin`). It **cannot** read a custom `posix_username` or `groups` claim from `auth.j7n.moe` to populate legacy SSH cert principals! On real hosts:
+In **Pattern 1A** (legacy per-app CA), Cloudflare **always** sets the certificate's `valid principals` to the **lowercased email local-part** (e.g., `admin@j7n.moe` → principal `admin`). It **cannot** read a custom `posix_username` or `groups` claim from `auth.example.org` to populate legacy SSH cert principals! On real hosts:
 - `yngp2` / `mtrl2` / `mtrl6` expect `ubuntu` (or `root` for break-glass).
 - `mila-compute` expects an institutional POSIX user like `jacob-junqi.tian`.
 
@@ -126,16 +126,16 @@ In **Pattern 1A** (legacy per-app CA), Cloudflare **always** sets the certificat
 1. **Recommended (Pattern 1A):** Use `AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u` (see [50-j7n-ca.conf](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/sshd_config.d/50-j7n-ca.conf)). For `/etc/ssh/auth_principals/ubuntu`, explicitly list `admin` (only the email prefixes allowed to become `ubuntu`).
 2. **Scoped `Match User` command (Pattern 1A):** `AuthorizedPrincipalsCommand /bin/echo 'admin'` with `AuthorizedPrincipalsCommandUser nobody` for a single 1-to-1 user mapping.
 3. **Avoid the dangerous wildcard pattern:** Cloudflare's docs mention echoing the certificate's own principals (`ssh-keygen -L -f - | grep -A1 Principals`). **Do NOT use that in production**, especially globally — it lets *any* user matching the Access app log in as *any* local account including `root` and bypasses `sshd`-side least privilege (and is fragile if formatting shifts across OpenSSH versions).
-4. **Better (Pattern 1B ZTIA):** `connection_rules.ssh.usernames: ["ubuntu"]` with `allow_email_alias: false` enforces exact POSIX username authorization per inline policy (which *can* match `oidc` claim `groups` from `auth.j7n.moe`!).
+4. **Better (Pattern 1B ZTIA):** `connection_rules.ssh.usernames: ["ubuntu"]` with `allow_email_alias: false` enforces exact POSIX username authorization per inline policy (which *can* match `oidc` claim `groups` from `auth.example.org`!).
 5. **Best (Pattern 2B Workers CA):** Our own Worker reads `posix_username` and `user_groups` straight from D1 `j7n-sso-db` and mints exact least-privilege OpenSSH cert principals (`["ubuntu"]` or `["j7n-ssh-admins"]`) directly.
 
 ---
 
 ## 3. Pattern 2 — Direct Workers-Native OIDC SSH Auth (Zero Tunnel/WARP on Data Plane)
 
-Both options below use `auth.j7n.moe` only on the **control plane** (brief HTTPS login/signing), while the **SSH data plane** runs directly over native IPv6 / WireGuard / BGP with zero proxy detour, full `mosh`, `ProxyJump`, `ssh -R`, agent forwarding, X11, and zero 10-hour Gateway disconnect cap.
+Both options below use `auth.example.org` only on the **control plane** (brief HTTPS login/signing), while the **SSH data plane** runs directly over native IPv6 / WireGuard / BGP with zero proxy detour, full `mosh`, `ProxyJump`, `ssh -R`, agent forwarding, X11, and zero 10-hour Gateway disconnect cap.
 
-### 3.1 Option 2A — OpenPubkey (`opkssh`) with `https://auth.j7n.moe`
+### 3.1 Option 2A — OpenPubkey (`opkssh`) with `https://auth.example.org`
 
 Verified directly against `github.com/openpubkey/opkssh` and `github.com/openpubkey/openpubkey v0.30.1`:
 
@@ -143,12 +143,12 @@ Verified directly against `github.com/openpubkey/opkssh` and `github.com/openpub
 - **How key binding works (PK Token):**
   1. Client (`opkssh login`) generates an ephemeral SSH keypair (`upk` / private key) and constructs Client-Instance Claims (`cic = { "rz": <random>, "upk": <jwk>, "alg": "ES256" }`).
   2. Client passes `nonce = Hash(cic)` in the standard OIDC `/oauth2/authorize` request (with `PKCE S256` via `rp.WithPKCE`).
-  3. `auth.j7n.moe` signs the `ES256` `id_token` containing that exact `nonce` — binding the user's ephemeral public key to the IdP identity without modifying OIDC!
+  3. `auth.example.org` signs the `ES256` `id_token` containing that exact `nonce` — binding the user's ephemeral public key to the IdP identity without modifying OIDC!
   4. `opkssh` wraps the key + compact PK Token inside a self-signed SSH certificate extension named **`openpubkey-pkt`** (default `~/.ssh/id_ecdsa`). OpenSSH `sshd` ignores unknown non-critical extensions (logging a harmless debug/warning line) and delegates trust verification to `AuthorizedKeysCommand`.
   5. Note on `openpubkey-act`: Keep `send_access_token: false` in `~/.opk/config.yml`! Enabling it embeds your bearer `access_token` inside the SSH certificate presented to *every* SSH server you connect to.
 - **Server configuration:**
-  - `/etc/opk/providers`: `https://auth.j7n.moe <OPKSSH_CLIENT_ID> oidc` (using `oidc` respects `auth.j7n.moe`'s 1h `id_token` expiration; alternatives are `12h`, `24h`, `48h`, `1week`, `oidc_refreshed`).
-  - `/etc/opk/auth_id`: supports email, `sub`, and structured custom group rules — e.g. `ubuntu oidc:groups:j7n-access https://auth.j7n.moe` and `root oidc:groups:admins https://auth.j7n.moe`.
+  - `/etc/opk/providers`: `https://auth.example.org <OPKSSH_CLIENT_ID> oidc` (using `oidc` respects `auth.example.org`'s 1h `id_token` expiration; alternatives are `12h`, `24h`, `48h`, `1week`, `oidc_refreshed`).
+  - `/etc/opk/auth_id`: supports email, `sub`, and structured custom group rules — e.g. `ubuntu oidc:groups:j7n-access https://auth.example.org` and `root oidc:groups:admins https://auth.example.org`.
   - `/etc/opk/config.yml` (mode `640`, `root:opksshuser`): optional `cache` block (`/var/cache/opkssh`, `max_age: 1h`, `fallback_max_age: 24h`) so logins survive temporary IdP/WAN blips, plus `deny_emails` and `deny_users`.
   - `/etc/ssh/sshd_config`:
     ```sshconfig
@@ -156,16 +156,16 @@ Verified directly against `github.com/openpubkey/opkssh` and `github.com/openpub
     AuthorizedKeysCommandUser opksshuser
     ```
   - **Chaining with FreeIPA `/usr/bin/sss_ssh_authorizedkeys`:** On root-controlled domain-joined hosts, replace `AuthorizedKeysCommand` with the reference wrapper [authorized-keys-chain.sh](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/authorized-keys-chain.sh), which invokes `opkssh verify` only for `*-cert-v01@openssh.com` offers (with `timeout 10 ... || true`), then invokes `/usr/bin/sss_ssh_authorizedkeys "$1"` (with `timeout 5 ... || true`). Failures in either backend never lock out the other.
-- **Required small extensions to `auth.j7n.moe` v1:**
-  - `auth.j7n.moe` v1 requires confidential clients (`client_secret_basic` / `client_secret_post`). For a clean native CLI client without embedding a shared secret, add `token_endpoint_auth_method: "none"` (PKCE-only public client) to `oidc_clients`, or pass a non-sensitive native client secret.
+- **Required small extensions to `auth.example.org` v1:**
+  - `auth.example.org` v1 requires confidential clients (`client_secret_basic` / `client_secret_post`). For a clean native CLI client without embedding a shared secret, add `token_endpoint_auth_method: "none"` (PKCE-only public client) to `oidc_clients`, or pass a non-sensitive native client secret.
   - Register loopback redirect URIs (`http://localhost:3000/login-callback`, `http://localhost:10001/login-callback`, `http://localhost:11110/login-callback`). Note: consider allowing RFC 8252 ephemeral loopback port matching on `http://127.0.0.1:<port>/login-callback` & `http://localhost:<port>/login-callback`.
-  - Ensure `groups` is always included in the `id_token` when scope `profile` or `groups` is requested (already included in `auth.j7n.moe` v1!).
+  - Ensure `groups` is always included in the `id_token` when scope `profile` or `groups` is requested (already included in `auth.example.org` v1!).
   - Optional: add RFC 8628 `device_authorization_endpoint` to enable `device_flow: true` on headless jumpboxes.
-- **Tradeoff vs Option 2B:** Zero CA private key to protect! On the flip side, every target server must install and update the Go `opkssh` binary (and trust its release chain), `sshd` must spawn a subprocess per connection, and `auth.j7n.moe` must be reachable whenever the JWKS cache expires. Also `opkssh` certificates are slightly larger than raw Ed25519 certs and emit unrecognized-extension log lines.
+- **Tradeoff vs Option 2B:** Zero CA private key to protect! On the flip side, every target server must install and update the Go `opkssh` binary (and trust its release chain), `sshd` must spawn a subprocess per connection, and `auth.example.org` must be reachable whenever the JWKS cache expires. Also `opkssh` certificates are slightly larger than raw Ed25519 certs and emit unrecognized-extension log lines.
 
-### 3.2 Option 2B — Serverless OpenSSH User CA Inside `auth.j7n.moe` (`POST /api/ssh/sign` + RFC 8628)
+### 3.2 Option 2B — Serverless OpenSSH User CA Inside `auth.example.org` (`POST /api/ssh/sign` + RFC 8628)
 
-Instead of running a Go verifier binary on every SSH server, `auth.j7n.moe` becomes a **zero-dependency OpenSSH Ed25519 User CA**. Servers need **only stock OpenSSH** with a 32-byte public key in `/etc/ssh/ca.pub` — zero extra daemons, zero outbound HTTPS from routers/servers at SSH login time!
+Instead of running a Go verifier binary on every SSH server, `auth.example.org` becomes a **zero-dependency OpenSSH Ed25519 User CA**. Servers need **only stock OpenSSH** with a 32-byte public key in `/etc/ssh/ca.pub` — zero extra daemons, zero outbound HTTPS from routers/servers at SSH login time!
 
 #### Cloudflare Workers Web Crypto Verification (`compatibilityDate: "2026-12-19"`)
 Checked live against `developers.cloudflare.com/workers/runtime-apis/web-crypto/index.md` and `compatibility-flags/index.md`:
@@ -179,7 +179,7 @@ sequenceDiagram
     autonumber
     participant CLI as j7n-ssh CLI<br/>(Local Machine)
     participant Browser as User Browser<br/>(Passkey / U2F / TOTP)
-    participant IdP as auth.j7n.moe Worker<br/>(Ed25519 User CA Secret)
+    participant IdP as auth.example.org Worker<br/>(Ed25519 User CA Secret)
     participant D1 as D1 + Sharded DO<br/>(j7n-sso-db / AUTH_COORDINATOR)
     participant Server as Ubuntu / Router sshd<br/>(Direct IPv6 / WireGuard)
 
@@ -240,7 +240,7 @@ Field order for `ssh-ed25519-cert-v01@openssh.com`:
   - Primary defense: **short TTL (1h)** limits blast radius automatically.
   - Immediate revocation: expose `GET /api/ssh/revoked-serials` (or signed OpenSSH KRL via `ssh-keygen -k`) containing unexpired `revoked_at IS NOT NULL` serials for servers to optionally pull into `RevokedKeys /etc/ssh/revoked_keys`.
   - Keep **one separate offline FIDO2 `ed25519-sk` break-glass key** per critical router (`akld1`) so a Cloudflare/Worker outage never locks you out after your 1h cert expires.
-- **Threat model caveat:** Storing the SSH CA private key in Cloudflare Workers Secrets means Cloudflare's runtime/account admins are in the TCB (same trust boundary as `auth.j7n.moe`'s `OIDC_SIGNING_PRIVATE_JWK`). For higher assurance, require step-up `uv=true` Passkey/FIDO2 for `root` principals and protect the Cloudflare account with hardware FIDO2 MFA.
+- **Threat model caveat:** Storing the SSH CA private key in Cloudflare Workers Secrets means Cloudflare's runtime/account admins are in the TCB (same trust boundary as `auth.example.org`'s `OIDC_SIGNING_PRIVATE_JWK`). For higher assurance, require step-up `uv=true` Passkey/FIDO2 for `root` principals and protect the Cloudflare account with hardware FIDO2 MFA.
 
 ---
 
@@ -248,18 +248,18 @@ Field order for `ssh-ed25519-cert-v01@openssh.com`:
 
 ### 4.1 Pattern 3A — PAM OAuth2 Device Flow (`pam_oidc_device` / `pam_oauth2_device`)
 - OpenSSH `sshd` sets `AuthenticationMethods keyboard-interactive` + `KbdInteractiveAuthentication yes` (`ChallengeResponseAuthentication yes` on OpenSSH 8.x), calling a C PAM module (`ncsa/pam_oidc_device`, `ICS-MU/pam_oauth2_device`, or `stfc/pam_oauth2_device`).
-- On every SSH login, the server requests an RFC 8628 device code from `auth.j7n.moe`, prints the URL + user code (and optional QR code) in the SSH prompt, and polls `/oauth2/token` until browser approval.
+- On every SSH login, the server requests an RFC 8628 device code from `auth.example.org`, prints the URL + user code (and optional QR code) in the SSH prompt, and polls `/oauth2/token` until browser approval.
 - **Why it is usually worse than Pattern 2B / 2A for our fleet:**
   - **Requires interactive keyboard-interactive prompts** on every new TCP connection (poor UX for `scp`, `sftp`, `rsync`, `git+ssh`, Ansible, and VS Code Remote-SSH unless `ControlMaster` multiplexing is kept open).
-  - **Zero offline survivability:** If `auth.j7n.moe` or outbound HTTPS from `akld1` fails, **no new SSH logins succeed**.
+  - **Zero offline survivability:** If `auth.example.org` or outbound HTTPS from `akld1` fails, **no new SSH logins succeed**.
   - **Higher server maintenance & attack surface:** Compiling/maintaining a C `.so` module in `/lib/security/` inside the PAM stack with `libcurl` + JSON parser; misconfigurations can lock out root/console logins.
   - **Does not support `mosh` seamlessly** without initial interactive SSH bootstrap.
   - **Cannot run on non-root `mila-compute`**.
 
 ### 4.2 Pattern 3B — Hardware FIDO2 `ed25519-sk` / `ecdsa-sk` Synced via HTTPS `AuthorizedKeysCommand`
 - Users generate hardware-backed, non-exportable SSH keys (`ssh-keygen -t ed25519-sk -O resident -O verify-required` for CTAP2 PIN+touch, or omit `verify-required` for tap-only older keys; use `ecdsa-sk` only if an authenticator lacks Ed25519).
-- Users upload public keys to `auth.j7n.moe` (`/account`), authenticated via Passkey/U2F/TOTP.
-- Servers run a tiny root-owned cron/systemd timer fetching `https://auth.j7n.moe/api/ssh/authorized-keys?host=<name>` (signed or pinned TLS + Service/Host token) atomically into `/var/cache/j7n-authkeys/<user>` (mode `0644`), served by `AuthorizedKeysCommand` (see step 3 in [authorized-keys-chain.sh](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/authorized-keys-chain.sh)).
+- Users upload public keys to `auth.example.org` (`/account`), authenticated via Passkey/U2F/TOTP.
+- Servers run a tiny root-owned cron/systemd timer fetching `https://auth.example.org/api/ssh/authorized-keys?host=<name>` (signed or pinned TLS + Service/Host token) atomically into `/var/cache/j7n-authkeys/<user>` (mode `0644`), served by `AuthorizedKeysCommand` (see step 3 in [authorized-keys-chain.sh](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/authorized-keys-chain.sh)).
 - **Strengths:**
   - **Best offline survivability of any centralized pattern:** Cached keys stay valid indefinitely on disk during a Cloudflare/IdP outage (stale-while-error!).
   - **Phishing-resistant hardware MFA per SSH connection** (physical tap/PIN on every login, private key never leaves the YubiKey/FIDO2 chip — stronger per-connection possession than a 1h bearer cert on disk!).
@@ -274,14 +274,14 @@ Field order for `ssh-ed25519-cert-v01@openssh.com`:
 
 ## 5. Comparison Matrix
 
-| Dimension | Pattern 1A: Legacy Access SLC (`cloudflared`) | Pattern 1B: ZTIA (`gateway_ca` + WARP) | Pattern 2A: OpenPubkey (`opkssh`) | Pattern 2B: Workers Ed25519 CA (`auth.j7n.moe`) | Pattern 3A: PAM OAuth2 Device (`pam_oidc_device`) | Pattern 3B: FIDO2 `-sk` + HTTPS Cache Sync |
+| Dimension | Pattern 1A: Legacy Access SLC (`cloudflared`) | Pattern 1B: ZTIA (`gateway_ca` + WARP) | Pattern 2A: OpenPubkey (`opkssh`) | Pattern 2B: Workers Ed25519 CA (`auth.example.org`) | Pattern 3A: PAM OAuth2 Device (`pam_oidc_device`) | Pattern 3B: FIDO2 `-sk` + HTTPS Cache Sync |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Data plane path** | CF Edge + Tunnel (TCP/WS) | CF Gateway TCP Proxy + Tunnel | Direct IPv6 / WireGuard / BGP | Direct IPv6 / WireGuard / BGP | Direct IPv6 / WireGuard / BGP | Direct IPv6 / WireGuard / BGP |
 | **Latency / Direct IPv6** | Detour via CF edge (worse) | Detour via CF edge (worse) | Native direct IPv6 | Native direct IPv6 | Native direct IPv6 | Native direct IPv6 |
 | **`mosh` (UDP)** | No | No | Yes | Yes | Awkward (needs interactive bootstrap) | Yes |
 | **`scp` / `sftp` / VS Code** | Yes (via `ProxyCommand`) | Yes (`capabilities` gated; no `-R`, no `ProxyJump`, no agent/X11 fwd, 10h cap) | Yes (all OpenSSH features) | Yes (all OpenSSH features) | Poor (prompts break non-interactive tools; needs `ControlMaster`) | Yes (touch prompt per new conn unless `ControlMaster`) |
 | **Static SSH keys eliminated?** | Yes (ephemeral certs) | Yes (ephemeral certs) | Yes (ephemeral PK-token certs) | Yes (1h ephemeral Ed25519 certs) | Yes (no SSH keys) | Public keys synced (hardware-bound private key) |
-| **MFA / Passkey / U2F** | Via `auth.j7n.moe` at Access login | Via `auth.j7n.moe` (+ optional proxy PIV/FIDO2) | Via `auth.j7n.moe` at `opkssh login` | Via `auth.j7n.moe` + `auth_time`/`amr` gating | Via `auth.j7n.moe` on every login | Hardware FIDO2 tap/PIN per SSH conn |
+| **MFA / Passkey / U2F** | Via `auth.example.org` at Access login | Via `auth.example.org` (+ optional proxy PIV/FIDO2) | Via `auth.example.org` at `opkssh login` | Via `auth.example.org` + `auth_time`/`amr` gating | Via `auth.example.org` on every login | Hardware FIDO2 tap/PIN per SSH conn |
 | **Offline / CF outage survivability** | **None** (Tunnel + Access required) | **None** (WARP + Gateway + Tunnel required) | High (existing cert + JWKS cache up to `fallback_max_age`) | High for active 1h certs (+ offline `-sk` break-glass) | **None** (IdP required on every SSH) | **Best** (local cache works indefinitely) |
 | **Root required on target?** | Yes (`TrustedUserCAKeys`) | Yes (`TrustedUserCAKeys`) | Yes (`AuthorizedKeysCommand`, or user-space `~/.opk` only if root already installed `opkssh`) | Yes (`TrustedUserCAKeys`) | Yes (`/etc/pam.d/sshd` + C `.so`) | Yes for sync (`AuthorizedKeysCommand`); FreeIPA self-service works for static `-sk` upload |
 | **Cloudflare plan cost** | Free (up to 50 users) | Free (up to 50 users, 24h logs); Logpush = Enterprise | $0 beyond Workers Free | $0 beyond Workers Free | $0 beyond Workers Free | $0 beyond Workers Free |
@@ -294,8 +294,8 @@ Field order for `ssh-ed25519-cert-v01@openssh.com`:
 
 ### 6.1 Archetype 1 — Root-Controlled Ubuntu Servers & Routers (`yngp2`, `mtrl2`, `mtrl6`, `akld1`)
 
-1. **Primary (Phase 1 — Quick Win): Option 2B (Workers Ed25519 User CA in `auth.j7n.moe`)**
-   - Deploy `ssh-cert-helper.ts` + `POST /api/ssh/sign` + RFC 8628 device flow in `auth.j7n.moe` (separate future PR after initial SSO stabilizes; enable `"webcrypto_ed25519_spec_verify"` compat flag).
+1. **Primary (Phase 1 — Quick Win): Option 2B (Workers Ed25519 User CA in `auth.example.org`)**
+   - Deploy `ssh-cert-helper.ts` + `POST /api/ssh/sign` + RFC 8628 device flow in `auth.example.org` (separate future PR after initial SSO stabilizes; enable `"webcrypto_ed25519_spec_verify"` compat flag).
    - Drop [50-j7n-ca.conf](ssh-examples/sshd_config.d/50-j7n-ca.conf) onto `yngp2`, `mtrl2`, `mtrl6`, and `akld1` with `/etc/ssh/ca.pub` + strict `/etc/ssh/auth_principals/%u`.
    - Always test login in a **second SSH session** after `sudo sshd -t && sudo systemctl reload ssh` before disabling password auth or removing legacy keys!
    - Keep **one offline hardware FIDO2 `ed25519-sk` break-glass key** in `authorized_keys` (or Pattern 3B synced cache) on `akld1` / core routers so a Workers/DNS incident cannot strand BGP/WireGuard recovery after the 1h cert expires.
@@ -303,7 +303,7 @@ Field order for `ssh-ed25519-cert-v01@openssh.com`:
 2. **Optional Add-On (Phase 2 — High-Audit Hosts Only): Pattern 1B (ZTIA)**
    - Use **only** for specific bastion/jump hosts or sensitive services where you explicitly want Cloudflare HPKE-encrypted SSH command logging or closed inbound port 22. Do **not** route router management (`akld1`) solely through WARP/Tunnel because router recovery requires an out-of-band direct path when upstream transit breaks.
    - Remember: ZTIA requires **inline** policies (not reusable policies) and drops active sessions after ≤10h.
-3. **Why not Option 2A (`opkssh`) as primary?** Great if you refuse to hold an Ed25519 CA secret inside Cloudflare Workers, *or* if you want multi-IdP federation (e.g., Google + `auth.j7n.moe` on the same box). Otherwise Option 2B is cleaner because routers (`akld1`) need **zero** Go binary updates and **zero** outbound HTTPS at login time.
+3. **Why not Option 2A (`opkssh`) as primary?** Great if you refuse to hold an Ed25519 CA secret inside Cloudflare Workers, *or* if you want multi-IdP federation (e.g., Google + `auth.example.org` on the same box). Otherwise Option 2B is cleaner because routers (`akld1`) need **zero** Go binary updates and **zero** outbound HTTPS at login time.
 
 ### 6.2 Archetype 2 — Non-Root Shared HPC Compute Nodes (`mila-cluster-compute-node-ssh.j7n.me`)
 
@@ -313,8 +313,8 @@ Field order for `ssh-ed25519-cert-v01@openssh.com`:
 - *(Note on user-space secondary `sshd`)*: Technically, running a private `sshd` bound to `127.0.0.1:2222` inside the Slurm job could load a custom `TrustedUserCAKeys`. **Generally NOT recommended**: it may violate HPC Acceptable Use Policy, bypasses `pam_slurm_adopt.so` job cgroup adoption and cluster audit logging, and complicates job cleanup.
 
 **CRITICAL — Immediate Impact of the `*.j7n.me` BeyondCorp Access Gate on `Host mila-compute`:**
-Because `j7n.me Internal Sites (BeyondCorp)` gates `*.j7n.me` with `auto_redirect_to_identity: true` → `https://auth.j7n.moe`:
-1. **Interactive sessions (`ssh mila-compute`):** Running `cloudflared access ssh --hostname mila-cluster-compute-node-ssh.j7n.me` now automatically pops your browser to `https://auth.j7n.moe/oauth2/authorize?...`, enforcing Passkey / FIDO U2F / TOTP before opening the tunnel to `localhost:22` on the compute node (cached for the policy's `24h` session duration in `~/.cloudflared/`). Note: verify this works seamlessly after upgrading local `cloudflared` from `2023.4.1` to the latest 2026 release.
+Because `j7n.me Internal Sites (BeyondCorp)` gates `*.j7n.me` with `auto_redirect_to_identity: true` → `https://auth.example.org`:
+1. **Interactive sessions (`ssh mila-compute`):** Running `cloudflared access ssh --hostname mila-cluster-compute-node-ssh.j7n.me` now automatically pops your browser to `https://auth.example.org/oauth2/authorize?...`, enforcing Passkey / FIDO U2F / TOTP before opening the tunnel to `localhost:22` on the compute node (cached for the policy's `24h` session duration in `~/.cloudflared/`). Note: verify this works seamlessly after upgrading local `cloudflared` from `2023.4.1` to the latest 2026 release.
 2. **Headless / VS Code Remote-SSH / `scp` / `rsync` without browser popups:** Configure a separate host alias (`Host mila-compute-headless` in [ssh_config.snippet](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/ssh_config.snippet)) pointing `ProxyCommand` to [cloudflared-mila-wrapper.sh](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/cloudflared-mila-wrapper.sh), which loads `TUNNEL_SERVICE_TOKEN_ID` and `TUNNEL_SERVICE_TOKEN_SECRET` from a `0600` file (`~/.config/j7n-ssh/service-token.env`) into the environment so secrets never leak in `ps aux` or `~/.ssh/config`. This matches the existing `j7n-cli-service-auth` reusable policy (`decision: "non_identity"`).
 3. **Principle of least privilege (recommended follow-up):** Because `j7n-cli-service-auth` is attached to `*.j7n.me`, consider creating a **more-specific exact-hostname Access app** for `mila-cluster-compute-node-ssh.j7n.me` (exact hostnames override wildcards in Cloudflare Access) if you want shorter session duration, stricter group membership, or a dedicated CLI Service Token scoped *only* to Mila SSH rather than every `*.j7n.me` web app!
 4. **Inner SSH auth layer (FreeIPA):** Replace legacy static RSA/Ed25519 keys uploaded to FreeIPA with a **hardware FIDO2 `ed25519-sk` key** (`ssh-keygen -t ed25519-sk -O resident -O verify-required`) **if** Mila's cluster `sshd` version (≥8.2p1) and FreeIPA schema accept `sk-ssh-ed25519@openssh.com` (test before deleting your existing FreeIPA key). Note that `cloudflared` itself runs *without* root on the compute node (just forwarding to `localhost:22`).
@@ -326,7 +326,7 @@ Because `j7n.me Internal Sites (BeyondCorp)` gates `*.j7n.me` with `auto_redirec
 All copy-pasteable templates live under [docs/ssh-examples/](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/) (contain zero real secrets):
 - [50-j7n-ca.conf](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/sshd_config.d/50-j7n-ca.conf) — Ubuntu/router `sshd_config.d` drop-in (`TrustedUserCAKeys`, `AuthorizedPrincipalsFile`, `PubkeyAcceptedKeyTypes` for OpenSSH 8.2–8.4 / `PubkeyAcceptedAlgorithms` for 8.5+).
 - [ssh_config.snippet](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/ssh_config.snippet) — Client `~/.ssh/config` for direct IPv6/WireGuard servers, interactive & headless `mila-compute`, and legacy SLC reference.
-- [opkssh-providers.example](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/opkssh-providers.example) — Server `/etc/opk/{providers,auth_id,config.yml}` and client `~/.opk/config.yml` for `auth.j7n.moe`.
+- [opkssh-providers.example](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/opkssh-providers.example) — Server `/etc/opk/{providers,auth_id,config.yml}` and client `~/.opk/config.yml` for `auth.example.org`.
 - [authorized-keys-chain.sh](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/authorized-keys-chain.sh) — Safe root-owned `AuthorizedKeysCommand` chaining `opkssh verify`, FreeIPA `/usr/bin/sss_ssh_authorizedkeys`, and optional Pattern 3B FIDO2 key cache.
 - [ssh-cert-helper.ts.example](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/ssh-cert-helper.ts.example) — Verified Workers Web Crypto `Ed25519` OpenSSH User CA cert signer (`PROTOCOL.certkeys v1.19`).
 - [cloudflared-mila-wrapper.sh](file:///home/ubuntu/cf-zero-trust/docs/ssh-examples/cloudflared-mila-wrapper.sh) — Mode `0700` `ProxyCommand` wrapper loading Service Token via environment variables.
@@ -358,17 +358,17 @@ cloudflared --version                                   # upgrade local 2023.4.1
 
 ---
 
-## 9. Deployed Binary-Free Gateway (`j7n-ssh-agent` on TCP `:2222`)
+## 9. Deployed Binary-Free Gateway (`beyond-home-ssh-agent` on TCP `:2222`)
 
-For stock OpenSSH clients (`ssh`, `scp`, `sftp`, `rsync`, VS Code Remote-SSH, mobile SSH clients) without installing `j7n-ssh` or `cloudflared`, the routers run the Go daemon **`j7n-ssh-agent`** (`agent/`) on public WAN TCP port **`2222`** (keeping `198.51.100.0/24` and `2001:db8::/48` closed in `nftables` `announced_prefix_protection`, and leaving port `22` `sshd` and `/root/.ssh/authorized_keys` untouched):
+For stock OpenSSH clients (`ssh`, `scp`, `sftp`, `rsync`, VS Code Remote-SSH, mobile SSH clients) without installing `j7n-ssh` or `cloudflared`, the routers run the Go daemon **`beyond-home-ssh-agent`** (`agent/`) on public WAN TCP port **`2222`** (keeping `198.51.100.0/24` and `2001:db8::/48` closed in `nftables` `announced_prefix_protection`, and leaving port `22` `sshd` and `/root/.ssh/authorized_keys` untouched):
 
 ```sh
 ssh -p 2222 root@203.0.113.10
 scp -P 2222 ./file root@203.0.113.10:/tmp/
 ```
 
-- **Auth flow (v2 captive pre-auth session gatekeeper):** Outer `ssh-userauth` verifies only `conn.User()` against `allowedUsers` (`root,ubuntu`), rejecting disallowed users immediately with `&ssh.BannerError{...}` (zero `auth.j7n.moe` sessions created) and letting allowed users proceed without blocking so GUI/mobile clients (such as Termius and Blink) open their monospace terminal viewport immediately. Zero router access is granted (`os/exec` is never imported; `127.0.0.1:22` is not dialed; secondary channels, forwards, and non-keepalive global requests stay blocked on `gateReady`) until the first `"session"` channel receives `"shell"`, `"exec"`, or `"subsystem"`, generates an in-memory ephemeral Ed25519 keypair, calls `POST https://auth.j7n.moe/api/ssh/agent/session` (`Bearer SSH_AGENT_TOKEN`), and receives approval via `POST /api/ssh/agent/wait` (backed by SQLite `ssh_sessions` + instant in-memory waiter wake-up inside `AuthCoordinator` Durable Object).
-- **ANSI QR + URL prompt:** Renders a pure-Go ISO/IEC 18004 Byte-mode ECC-M QR code (`agent/internal/qr/`, ported from `src/qr.ts`, v3 `29×29` with 2-module quiet zone → `33` cols × `17` half-block rows, `\x1b[30;107m...\x1b[0m` contrast wrap unless `TERM=dumb`) alongside `https://auth.j7n.moe/ssh/XXXX-YYYY`. For **PTY clients** (`ssh -t`, Termius, Blink), `j7n-ssh-agent` replies `true` immediately to the trigger request, emits the QR + URL with `\r\n` on the channel, buffers `window-change` (keeping latest), sends `keepalive@openssh.com` every `10s`, and uses a single stdin reader goroutine supporting `Ctrl+C`/`Ctrl+D`/EOF cancel before seamless handoff. For **non-PTY clients** (`ssh host 'cmd'`, `scp -P 2222`, `sftp -P 2222`, pipes), `triggerReq` stays unanswered and the QR + URL are written with `\n` strictly to `stderr` so `stdin`/`stdout` remain 100% binary-clean (no longer suppressed by `-o LogLevel=ERROR`).
+- **Auth flow (v2 captive pre-auth session gatekeeper):** Outer `ssh-userauth` verifies only `conn.User()` against `allowedUsers` (`root,ubuntu`), rejecting disallowed users immediately with `&ssh.BannerError{...}` (zero `auth.example.org` sessions created) and letting allowed users proceed without blocking so GUI/mobile clients (such as Termius and Blink) open their monospace terminal viewport immediately. Zero router access is granted (`os/exec` is never imported; `127.0.0.1:22` is not dialed; secondary channels, forwards, and non-keepalive global requests stay blocked on `gateReady`) until the first `"session"` channel receives `"shell"`, `"exec"`, or `"subsystem"`, generates an in-memory ephemeral Ed25519 keypair, calls `POST https://auth.example.org/api/ssh/agent/session` (`Bearer SSH_AGENT_TOKEN`), and receives approval via `POST /api/ssh/agent/wait` (backed by SQLite `ssh_sessions` + instant in-memory waiter wake-up inside `AuthCoordinator` Durable Object).
+- **ANSI QR + URL prompt:** Renders a pure-Go ISO/IEC 18004 Byte-mode ECC-M QR code (`agent/internal/qr/`, ported from `src/qr.ts`, v3 `29×29` with 2-module quiet zone → `33` cols × `17` half-block rows, `\x1b[30;107m...\x1b[0m` contrast wrap unless `TERM=dumb`) alongside `https://auth.example.org/ssh/XXXX-YYYY`. For **PTY clients** (`ssh -t`, Termius, Blink), `beyond-home-ssh-agent` replies `true` immediately to the trigger request, emits the QR + URL with `\r\n` on the channel, buffers `window-change` (keeping latest), sends `keepalive@openssh.com` every `10s`, and uses a single stdin reader goroutine supporting `Ctrl+C`/`Ctrl+D`/EOF cancel before seamless handoff. For **non-PTY clients** (`ssh host 'cmd'`, `scp -P 2222`, `sftp -P 2222`, pipes), `triggerReq` stays unanswered and the QR + URL are written with `\n` strictly to `stderr` so `stdin`/`stdout` remain 100% binary-clean (no longer suppressed by `-o LogLevel=ERROR`).
 - **Browser approval:** `GET /ssh/:code` requires a trusted SSO session (untrusted OTC sessions are rejected) with fresh MFA (<= 1 hour), displays the router name, target account, SSH client IP, and IP-mismatch warning, and on approval mints a 120s single-session Ed25519 certificate (`via=router-agent,host=<router>`).
-- **Local handoff:** `j7n-ssh-agent` authenticates to `127.0.0.1:22` verifying the router's own loaded modern host keys (`ed25519`/`ecdsa`/`rsa`, never DSA), zeroes the ephemeral private key, replays buffered `setupReqs` (`pty-req`, `env`, `auth-agent-req@openssh.com`, `x11-req`) plus the latest `window-change`, forwards `triggerReq`, signals `gateReady`, and symmetrically bridges SSH channels, requests, stderr, and half-close EOFs so stock `sshd` handles PAM, `sftp`, `scp`, `-L`/`-R`/`-J`/`-A`, and exit codes.
+- **Local handoff:** `beyond-home-ssh-agent` authenticates to `127.0.0.1:22` verifying the router's own loaded modern host keys (`ed25519`/`ecdsa`/`rsa`, never DSA), zeroes the ephemeral private key, replays buffered `setupReqs` (`pty-req`, `env`, `auth-agent-req@openssh.com`, `x11-req`) plus the latest `window-change`, forwards `triggerReq`, signals `gateReady`, and symmetrically bridges SSH channels, requests, stderr, and half-close EOFs so stock `sshd` handles PAM, `sftp`, `scp`, `-L`/`-R`/`-J`/`-A`, and exit codes.
 - **Deployment:** Worker `j7n-sso-idp` version `7f44e191-dffa-433f-b4e4-2e3680fd43df` (unchanged for v2); Ansible role `~/bird-configs/roles/ssh_agent/` & playbook `~/bird-configs/ssh_agent.yml`. v2 is live on 20/20 online routers; pending offline routers on next boot: `ansible-playbook ssh_agent.yml --limit vncv1,tkyo11`.

@@ -1,4 +1,4 @@
-name: Release j7n-ssh-agent
+name: Release beyond-home-ssh-agent
 
 on:
   push:
@@ -47,19 +47,19 @@ jobs:
         run: |
           set -euo pipefail
           cd agent
-          VERSION="$RELEASE_TAG" SKIP_LOCAL_ASSETS=1 ./build.sh
+          VERSION="$RELEASE_TAG" ./build.sh
           cp ../scripts/install.sh dist/install.sh
           chmod 0755 dist/install.sh
           (
             cd dist
-            sha256sum j7n-ssh-agent-linux-* install.sh > SHA256SUMS
+            sha256sum beyond-home-ssh-agent-linux-* install.sh > SHA256SUMS
           )
           cat dist/SHA256SUMS
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: j7n-ssh-agent-${{ env.RELEASE_TAG }}
+          name: beyond-home-ssh-agent-${{ env.RELEASE_TAG }}
           path: agent/dist/*
           if-no-files-found: error
 
@@ -70,22 +70,22 @@ jobs:
           set -euo pipefail
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" \
-              agent/dist/j7n-ssh-agent-linux-amd64 \
-              agent/dist/j7n-ssh-agent-linux-arm64 \
-              agent/dist/j7n-ssh-agent-linux-armv7 \
-              agent/dist/j7n-ssh-agent-linux-riscv64 \
+              agent/dist/beyond-home-ssh-agent-linux-amd64 \
+              agent/dist/beyond-home-ssh-agent-linux-arm64 \
+              agent/dist/beyond-home-ssh-agent-linux-armv7 \
+              agent/dist/beyond-home-ssh-agent-linux-riscv64 \
               agent/dist/install.sh \
               agent/dist/SHA256SUMS \
               --clobber
           else
             gh release create "$RELEASE_TAG" \
-              agent/dist/j7n-ssh-agent-linux-amd64 \
-              agent/dist/j7n-ssh-agent-linux-arm64 \
-              agent/dist/j7n-ssh-agent-linux-armv7 \
-              agent/dist/j7n-ssh-agent-linux-riscv64 \
+              agent/dist/beyond-home-ssh-agent-linux-amd64 \
+              agent/dist/beyond-home-ssh-agent-linux-arm64 \
+              agent/dist/beyond-home-ssh-agent-linux-armv7 \
+              agent/dist/beyond-home-ssh-agent-linux-riscv64 \
               agent/dist/install.sh \
               agent/dist/SHA256SUMS \
-              --title "j7n-ssh-agent ${RELEASE_TAG}" \
+              --title "beyond-home-ssh-agent ${RELEASE_TAG}" \
               --generate-notes \
               --latest
           fi

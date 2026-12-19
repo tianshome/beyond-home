@@ -808,7 +808,7 @@ export function renderEnrollPage(props: EnrollPageProps): string {
       `<div class="card-head">` +
       `<div>` +
       `<h2 id="sessions-heading" class="section-title">Active Sessions &amp; Remote Logout</h2>` +
-      `<p class="panel-hint">Monitor signed-in browsers and remotely terminate untrusted or lost devices. Signing out here invalidates the auth.j7n.moe session immediately.</p>` +
+      `<p class="panel-hint">Monitor signed-in browsers and remotely terminate untrusted or lost devices. Signing out here invalidates the auth.example.org session immediately.</p>` +
       `</div>` +
       `<button type="button" id="btn-revoke-other-sessions" class="btn btn-danger-ghost btn-sm"${otherSessionsCount === 0 ? " disabled" : ""}>Sign out all other devices</button>` +
       `</div>` +
@@ -1099,7 +1099,7 @@ export function renderLogoutPage(props: LogoutPageProps): string {
       `<div class="cred-dates"><span>Expires: ${escapeHtml(formatEpochIso(user.expiresAt))}</span></div>` +
       `</div>`
     : `<div class="home-user-card">` +
-      `<div class="user-display-name">No active auth.j7n.moe session on this browser</div>` +
+      `<div class="user-display-name">No active auth.example.org session on this browser</div>` +
       `<p class="panel-hint">You can still clear any cached Cloudflare Access session across *.j7n.me apps below.</p>` +
       `</div>`;
 
@@ -1115,7 +1115,7 @@ export function renderLogoutPage(props: LogoutPageProps): string {
     sessionBlock +
     `<div class="stack-sm">` +
     `<button type="button" id="btn-logout-access" class="btn btn-primary btn-block">Sign out everywhere (SSO + Cloudflare Access)</button>` +
-    `<button type="button" id="btn-logout" class="btn btn-secondary btn-block">Sign out of auth.j7n.moe only</button>` +
+    `<button type="button" id="btn-logout" class="btn btn-secondary btn-block">Sign out of auth.example.org only</button>` +
     `<a class="btn btn-ghost btn-block" href="/">Back to Home</a>` +
     `</div>` +
     `<footer class="card-footer">` +

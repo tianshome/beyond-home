@@ -18,7 +18,7 @@ func TestEncodeMatrixMatchesTS(t *testing.T) {
 		t.Skip("node not found in PATH")
 	}
 
-	const input = "https://auth.j7n.moe/ssh/BCDF-GHJK"
+	const input = "https://auth.example.org/ssh/BCDF-GHJK"
 	tsPath, err := filepath.Abs(filepath.Join("..", "..", "..", "src", "qr.ts"))
 	if err != nil {
 		t.Fatalf("resolve src/qr.ts: %v", err)
@@ -84,7 +84,7 @@ func TestEncodeMatrixMatchesTS(t *testing.T) {
 }
 
 func TestRenderANSIFormat(t *testing.T) {
-	const input = "https://auth.j7n.moe/ssh/BCDF-GHJK"
+	const input = "https://auth.example.org/ssh/BCDF-GHJK"
 	rendered, err := RenderANSI(input, "  ", "\r\n", true)
 	if err != nil {
 		t.Fatalf("RenderANSI failed: %v", err)
