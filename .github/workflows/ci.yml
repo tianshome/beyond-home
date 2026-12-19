@@ -32,7 +32,7 @@ jobs:
       - name: Typecheck and test Worker
         run: |
           npm ci
-          npm run typecheck
+          npm exec --yes --package=typescript@6.0.2 -- tsc --noEmit
           npm test
 
       - name: Test and build j7n-ssh-agent
