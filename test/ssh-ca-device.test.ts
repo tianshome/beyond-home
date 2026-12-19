@@ -1,0 +1,1235 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+import {
+  encryptSecret,
+  hashPassword,
+  randomToken,
+  sha256Hex,
+  verifyJwtEs256,
+  type EcJwk,
+} from "../src/crypto.ts";
+import {
+  computeOpenSshFingerprint,
+  formatOpenSshEd25519Pubkey,
+  normalizeUserCode,
+  resolveAuthorizedPrincipals,
+  resolveTargetUserPrincipals,
+} from "../src/ssh-ca.ts";
+import { base32Encode, computeTotp } from "../src/totp.ts";
+import type {
+  AuthCoordinatorNamespace,
+  AuthCoordinatorStub,
+  D1DatabaseLike,
+  D1PreparedStatementLike,
+  Env,
+  SshLoginSessionCreateInput,
+  SshLoginSessionWaitResult,
+} from "../src/types.ts";
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workers") {
+      return {
+        url: "data:text/javascript,export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }",
+        shortCircuit: true,
+      };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { default: worker } = await import("../src/index.ts");
+
+class SqliteD1Mock implements D1DatabaseLike {
+  readonly db: DatabaseSync;
+
+  constructor(schemaSql: string) {
+    this.db = new DatabaseSync(":memory:");
+    this.db.exec(schemaSql);
+  }
+
+  prepare(query: string): D1PreparedStatementLike {
+    const db = this.db;
+    const makeStmt = (bound: unknown[]): D1PreparedStatementLike => ({
+      bind(...values: unknown[]) {
+        return makeStmt(values);
+      },
+      async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+        const row = db.prepare(query).get(...(bound as never[])) as Record<string, unknown> | undefined;
+        if (!row) return null;
+        if (colName) return (row[colName] as T) ?? null;
+        return row as T;
+      },
+      async all<T = Record<string, unknown>>() {
+        const results = db.prepare(query).all(...(bound as never[])) as T[];
+        return { results, success: true };
+      },
+      async run() {
+        const res = db.prepare(query).run(...(bound as never[]));
+        return {
+          success: true,
+          meta: { changes: Number(res.changes), last_row_id: Number(res.lastInsertRowid) },
+        };
+      },
+    });
+    return makeStmt([]);
+  }
+
+  async batch<T = unknown>(statements: D1PreparedStatementLike[]) {
+    const out: Array<{ results: T[]; success: boolean }> = [];
+    for (const stmt of statements) {
+      await stmt.run();
+      out.push({ results: [], success: true });
+    }
+    return out;
+  }
+}
+
+class MemoryCoordinatorNamespace implements AuthCoordinatorNamespace {
+  readonly shards = new Map<string, AuthCoordinatorStub>();
+
+  getByName(name: string): AuthCoordinatorStub {
+    let stub = this.shards.get(name);
+    if (!stub) {
+      const rates = new Map<string, { count: number; resetAt: number }>();
+      const challenges = new Map<string, { payload: string; expiresAt: number }>();
+      const codes = new Map<string, { payload: string; expiresAt: number }>();
+      const totpSteps = new Map<string, number>();
+      const sshSessions = new Map<
+        string,
+        SshLoginSessionCreateInput & {
+          status: "pending" | "approved" | "denied" | "consumed";
+          resultJson: string | null;
+          createdAt: number;
+          expiresAt: number;
+        }
+      >();
+      const sshWaiters = new Map<string, Set<() => void>>();
+      const notifySsh = (code: string) => {
+        const set = sshWaiters.get(code);
+        if (!set) return;
+        sshWaiters.delete(code);
+        for (const fn of set) fn();
+      };
+      const inspectSsh = (code: string): SshLoginSessionWaitResult => {
+        const row = sshSessions.get(code);
+        if (!row) return { status: "not_found" };
+        if (row.expiresAt <= Date.now()) return { status: "expired" };
+        if (row.status === "denied") return { status: "denied" };
+        if (row.status === "consumed") return { status: "not_found" };
+        if (row.status === "approved") {
+          const out = row.resultJson;
+          row.status = "consumed";
+          row.resultJson = null;
+          return { status: "approved", resultJson: out };
+        }
+        return { status: "pending" };
+      };
+
+      stub = {
+        async checkRateLimit(bucketKey, maxAttempts, windowMs) {
+          const now = Date.now();
+          const cur = rates.get(bucketKey);
+          if (!cur || cur.resetAt <= now) {
+            const resetAt = now + windowMs;
+            rates.set(bucketKey, { count: 1, resetAt });
+            return { allowed: true, remaining: maxAttempts - 1, resetAt, retryAfterSeconds: 0 };
+          }
+          cur.count += 1;
+          const allowed = cur.count <= maxAttempts;
+          return {
+            allowed,
+            remaining: Math.max(0, maxAttempts - cur.count),
+            resetAt: cur.resetAt,
+            retryAfterSeconds: allowed ? 0 : Math.ceil((cur.resetAt - now) / 1000),
+          };
+        },
+        async storeChallenge(id, payloadJson, ttlMs) {
+          challenges.set(id, { payload: payloadJson, expiresAt: Date.now() + ttlMs });
+        },
+        async consumeChallenge(id) {
+          const item = challenges.get(id);
+          challenges.delete(id);
+          if (!item || item.expiresAt <= Date.now()) return null;
+          return item.payload;
+        },
+        async storeAuthCode(codeHash, payloadJson, ttlMs) {
+          codes.set(codeHash, { payload: payloadJson, expiresAt: Date.now() + ttlMs });
+        },
+        async consumeAuthCode(codeHash) {
+          const item = codes.get(codeHash);
+          codes.delete(codeHash);
+          if (!item || item.expiresAt <= Date.now()) return null;
+          return item.payload;
+        },
+        async checkAndRecordTotpStep(userId, step) {
+          const prev = totpSteps.get(userId);
+          if (prev !== undefined && step <= prev) return false;
+          totpSteps.set(userId, step);
+          return true;
+        },
+        async createSshSession(input) {
+          const now = Date.now();
+          const existing = sshSessions.get(input.code);
+          if (existing && existing.expiresAt > now) return false;
+          sshSessions.set(input.code, {
+            ...input,
+            status: "pending",
+            resultJson: null,
+            createdAt: now,
+            expiresAt: now + input.ttlMs,
+          });
+          return true;
+        },
+        async getSshSession(code) {
+          const row = sshSessions.get(code);
+          if (!row) return null;
+          return {
+            code: row.code,
+            routerName: row.routerName,
+            targetUser: row.targetUser,
+            clientIp: row.clientIp,
+            clientVersion: row.clientVersion,
+            publicKey: row.publicKey,
+            status: row.expiresAt <= Date.now() ? "expired" : row.status,
+            createdAt: row.createdAt,
+            expiresAt: row.expiresAt,
+          };
+        },
+        async resolveSshSession(code, decision, resultJson) {
+          const row = sshSessions.get(code);
+          if (!row || row.expiresAt <= Date.now() || row.status !== "pending") return false;
+          row.status = decision;
+          row.resultJson = decision === "approved" ? resultJson : null;
+          notifySsh(code);
+          return true;
+        },
+        async waitSshSession(code, pollTokenHash, waitMs) {
+          const row = sshSessions.get(code);
+          if (!row) return { status: "not_found" };
+          if (row.pollTokenHash !== pollTokenHash) return { status: "unauthorized" };
+          const cur = inspectSsh(code);
+          if (cur.status !== "pending") return cur;
+          const clamped = Math.min(Math.max(Math.floor(waitMs), 0), 20_000, Math.max(0, row.expiresAt - Date.now()));
+          if (clamped > 0) {
+            await new Promise<void>((resolve) => {
+              let done = false;
+              const finish = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                const set = sshWaiters.get(code);
+                if (set) {
+                  set.delete(finish);
+                  if (set.size === 0) sshWaiters.delete(code);
+                }
+                resolve();
+              };
+              const timer = setTimeout(finish, clamped);
+              let set = sshWaiters.get(code);
+              if (!set) {
+                set = new Set();
+                sshWaiters.set(code, set);
+              }
+              set.add(finish);
+            });
+          }
+          return inspectSsh(code);
+        },
+      };
+      this.shards.set(name, stub);
+    }
+    return stub;
+  }
+}
+
+function mergeCookies(existing: Record<string, string>, res: Response): Record<string, string> {
+  const next = { ...existing };
+  for (const sc of res.headers.getSetCookie()) {
+    const pair = sc.split(";")[0] ?? "";
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    const k = pair.slice(0, eq).trim();
+    const v = pair.slice(eq + 1).trim();
+    if (!v || sc.includes("Max-Age=0")) delete next[k];
+    else next[k] = decodeURIComponent(v);
+  }
+  return next;
+}
+
+function cookieHeader(jar: Record<string, string>): string {
+  return Object.entries(jar)
+    .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
+    .join("; ");
+}
+
+async function createSshTestHarness() {
+  const s1 = readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8");
+  const s2 = readFileSync(new URL("../migrations/0002_ssh_ca.sql", import.meta.url), "utf8");
+  const s3 = readFileSync(new URL("../migrations/0003_one_time_codes.sql", import.meta.url), "utf8");
+  const db = new SqliteD1Mock(`${s1}\n${s2}\n${s3}`);
+  const coord = new MemoryCoordinatorNamespace();
+
+  const oidcKp = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  );
+  const privJwk = (await crypto.subtle.exportKey("jwk", oidcKp.privateKey)) as EcJwk;
+  const pubJwk = (await crypto.subtle.exportKey("jwk", oidcKp.publicKey)) as EcJwk;
+  privJwk.kid = "j7n-ssh-test-kid";
+  pubJwk.kid = "j7n-ssh-test-kid";
+
+  const sshKp = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const sshPkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", sshKp.privateKey));
+  const sshPubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", sshKp.publicKey));
+
+  const userKeyPair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const userPubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", userKeyPair.publicKey));
+  const userPubOpenSsh = formatOpenSshEd25519Pubkey(userPubRaw, "alice@laptop");
+
+  const adminToken = randomToken(32);
+  const sshAgentToken = randomToken(32);
+  const encryptionKey = randomToken(32);
+  const env: Env = {
+    DB: db,
+    AUTH_COORDINATOR: coord,
+    ISSUER_URL: "https://auth.j7n.moe",
+    RP_ID: "auth.j7n.moe",
+    RP_NAME: "j7n Zero-Trust SSO",
+    OIDC_SIGNING_PRIVATE_JWK: JSON.stringify(privJwk),
+    OIDC_SIGNING_PUBLIC_JWK: JSON.stringify(pubJwk),
+    SSO_ENCRYPTION_KEY: encryptionKey,
+    ADMIN_API_TOKEN_HASH: await sha256Hex(adminToken),
+    SSH_CA_ED25519_PKCS8_B64: Buffer.from(sshPkcs8).toString("base64"),
+    SSH_CA_ED25519_PUB_RAW_B64: Buffer.from(sshPubRaw).toString("base64"),
+    SSH_AGENT_TOKEN_HASH: await sha256Hex(sshAgentToken),
+  };
+
+  return { db, coord, env, adminToken, sshAgentToken, encryptionKey, pubJwk, sshPubRaw, userPubOpenSsh };
+}
+
+describe("SSH CA principal authorization helpers", () => {
+  it("enforces strict group-to-principal mapping and refuses empty/invalid requests", () => {
+    assert.deepEqual(resolveAuthorizedPrincipals(["admins", "j7n-access"], "jacob"), {
+      ok: true,
+      principals: ["j7n-ssh-root", "j7n-ssh-admins", "ubuntu", "jacob"],
+      isAdminGrant: true,
+    });
+    assert.deepEqual(resolveAuthorizedPrincipals(["j7n-access"], "guest"), {
+      ok: true,
+      principals: ["ubuntu", "guest"],
+      isAdminGrant: false,
+    });
+    assert.equal(resolveAuthorizedPrincipals(["j7n-access"], "guest", ["j7n-ssh-root"]).ok, false);
+    assert.equal(resolveAuthorizedPrincipals([], "nobody").ok, false);
+    assert.equal(resolveAuthorizedPrincipals(["admins"], "jacob", ["root;id"]).ok, false);
+  });
+});
+
+describe("RFC 8628 Device Flow + Workers Ed25519 SSH User CA", () => {
+  it("handles full device flow (pending, slow_down, deny, approve, consume, expired) and open-redirect rejection", async () => {
+    const { db, env, adminToken, encryptionKey, pubJwk } = await createSshTestHarness();
+
+    // Seed admin user with password + TOTP
+    const createRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/admin/users", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          email: "admin@j7n.moe",
+          username: "jacob",
+          displayName: "Jacob",
+          groups: ["admins", "j7n-access"],
+        }),
+      }),
+      env,
+    );
+    const { id: userId } = (await createRes.json()) as { id: string };
+    const password = "StrongPassword!2026";
+    const totpSeed = new TextEncoder().encode("12345678901234567890");
+    await db
+      .prepare("UPDATE users SET password_hash = ?, totp_secret_enc = ?, totp_enabled = 1 WHERE id = ?")
+      .bind(await hashPassword(password), await encryptSecret(base32Encode(totpSeed), encryptionKey), userId)
+      .run();
+
+    // Reject unknown/confidential client and invalid scope
+    const badClient = await worker.fetch(
+      new Request("https://auth.j7n.moe/oauth2/device_authorization", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ client_id: "unknown" }).toString(),
+      }),
+      env,
+    );
+    assert.equal(badClient.status, 401);
+
+    // Start device authorization for public CLI client j7n-ssh-cli
+    const startRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/oauth2/device_authorization", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: "j7n-ssh-cli",
+          scope: "openid email profile groups ssh:sign",
+        }).toString(),
+      }),
+      env,
+    );
+    assert.equal(startRes.status, 200);
+    const dev = (await startRes.json()) as {
+      device_code: string;
+      user_code: string;
+      verification_uri: string;
+      verification_uri_complete: string;
+      expires_in: number;
+      interval: number;
+    };
+    assert.match(dev.user_code, /^[BCDFGHJKLMNPQRSTVWXZ23456789]{4}-[BCDFGHJKLMNPQRSTVWXZ23456789]{4}$/);
+    assert.equal(dev.expires_in, 300);
+    assert.equal(dev.interval, 5);
+    assert.equal(dev.verification_uri, "https://auth.j7n.moe/device");
+    assert.ok(dev.verification_uri_complete.includes(encodeURIComponent(dev.user_code)));
+
+    // First poll -> authorization_pending
+    const pollBody = new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      device_code: dev.device_code,
+      client_id: "j7n-ssh-cli",
+    }).toString();
+    const poll1 = await worker.fetch(
+      new Request("https://auth.j7n.moe/oauth2/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: pollBody,
+      }),
+      env,
+    );
+    assert.equal(poll1.status, 400);
+    assert.equal(((await poll1.json()) as { error: string }).error, "authorization_pending");
+
+    // Immediate second poll -> slow_down
+    const poll2 = await worker.fetch(
+      new Request("https://auth.j7n.moe/oauth2/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: pollBody,
+      }),
+      env,
+    );
+    assert.equal(poll2.status, 400);
+    assert.equal(((await poll2.json()) as { error: string }).error, "slow_down");
+
+    // Unauthenticated GET /device redirects to /login?return_to=...
+    const unauthDev = await worker.fetch(
+      new Request(dev.verification_uri_complete),
+      env,
+    );
+    assert.equal(unauthDev.status, 302);
+    assert.equal(
+      unauthDev.headers.get("Location"),
+      `/login?return_to=${encodeURIComponent(`/device?code=${encodeURIComponent(dev.user_code)}`)}`,
+    );
+
+    // Open-redirect rejection on /login?return_to=https://evil.example
+    const evilLogin = await worker.fetch(
+      new Request("https://auth.j7n.moe/login?return_to=https://evil.example/steal"),
+      env,
+    );
+    assert.equal(evilLogin.status, 200);
+    const evilHtml = await evilLogin.text();
+    assert.ok(!evilHtml.includes("https://evil.example"));
+    let jar = mergeCookies({}, evilLogin);
+    const csrf = jar["__Host-csrf"] ?? "";
+
+    // Authenticate with TOTP and verify evil returnTo becomes /account
+    const code1 = await computeTotp(totpSeed, Date.now(), 30, 6);
+    const loginRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/auth/totp/verify", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf,
+          Cookie: cookieHeader(jar),
+        },
+        body: JSON.stringify({
+          identifier: "admin@j7n.moe",
+          password,
+          code: code1,
+          returnTo: "https://evil.example/phish",
+        }),
+      }),
+      env,
+    );
+    assert.equal(loginRes.status, 200);
+    const loginJson = (await loginRes.json()) as { redirectTo: string };
+    assert.equal(loginJson.redirectTo, "/account");
+    jar = mergeCookies(jar, loginRes);
+
+    // Also verify valid relative returnTo passes through
+    const devLoginPage = await worker.fetch(
+      new Request(`https://auth.j7n.moe/login?return_to=${encodeURIComponent(`/device?code=${dev.user_code}`)}`),
+      env,
+    );
+    assert.ok((await devLoginPage.text()).includes(`data-return-to="/device?code=${dev.user_code}"`));
+
+    // GET /device?code=... with fresh MFA renders 200 w/ strict CSP
+    const devPage = await worker.fetch(
+      new Request(dev.verification_uri_complete, {
+        headers: { Cookie: cookieHeader(jar) },
+      }),
+      env,
+    );
+    assert.equal(devPage.status, 200);
+    assert.ok((devPage.headers.get("Content-Security-Policy") ?? "").includes("script-src 'self'"));
+    assert.ok((await devPage.text()).includes("j7n SSH CLI"));
+
+    // CSRF required on /api/device/approve
+    const noCsrfApprove = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/device/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader(jar) },
+        body: JSON.stringify({ userCode: dev.user_code }),
+      }),
+      env,
+    );
+    assert.equal(noCsrfApprove.status, 403);
+
+    // Approve device code
+    const approveRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/device/approve", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf,
+          Cookie: cookieHeader(jar),
+        },
+        body: JSON.stringify({ userCode: dev.user_code.toLowerCase().replace("-", " ") }),
+      }),
+      env,
+    );
+    assert.equal(approveRes.status, 200);
+
+    // Backdate last_polled_at by 6s to simulate waiting interval
+    await db
+      .prepare("UPDATE device_codes SET last_polled_at = ? WHERE user_code_hash = ?")
+      .bind(Date.now() - 6000, await sha256Hex(normalizeUserCode(dev.user_code)))
+      .run();
+
+    // Poll returns access_token + id_token
+    const tokRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/oauth2/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: pollBody,
+      }),
+      env,
+    );
+    assert.equal(tokRes.status, 200);
+    const tokBody = (await tokRes.json()) as {
+      access_token: string;
+      id_token: string;
+      scope: string;
+      expires_in: number;
+    };
+    assert.equal(tokBody.expires_in, 600);
+    assert.ok(tokBody.scope.includes("ssh:sign"));
+    const verified = await verifyJwtEs256(tokBody.id_token, pubJwk, {
+      issuer: "https://auth.j7n.moe",
+      audience: "j7n-ssh-cli",
+    });
+    assert.equal(verified.valid, true);
+    assert.deepEqual(verified.payload?.amr, ["pwd", "otp"]);
+
+    // Replay consumed device code -> invalid_grant
+    const replayRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/oauth2/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: pollBody,
+      }),
+      env,
+    );
+    assert.equal(replayRes.status, 400);
+    assert.equal(((await replayRes.json()) as { error: string }).error, "invalid_grant");
+
+    // Denied flow
+    const denyStart = await worker.fetch(
+      new Request("https://auth.j7n.moe/oauth2/device_authorization", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ client_id: "j7n-ssh-cli" }).toString(),
+      }),
+      env,
+    );
+    const devDeny = (await denyStart.json()) as { device_code: string; user_code: string };
+    const denyRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/device/deny", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf,
+          Cookie: cookieHeader(jar),
+        },
+        body: JSON.stringify({ userCode: devDeny.user_code }),
+      }),
+      env,
+    );
+    assert.equal(denyRes.status, 200);
+    const denyPoll = await worker.fetch(
+      new Request("https://auth.j7n.moe/oauth2/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+          device_code: devDeny.device_code,
+          client_id: "j7n-ssh-cli",
+        }).toString(),
+      }),
+      env,
+    );
+    assert.equal(denyPoll.status, 400);
+    assert.equal(((await denyPoll.json()) as { error: string }).error, "access_denied");
+
+    // Expired flow
+    const expStart = await worker.fetch(
+      new Request("https://auth.j7n.moe/oauth2/device_authorization", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ client_id: "j7n-ssh-cli" }).toString(),
+      }),
+      env,
+    );
+    const devExp = (await expStart.json()) as { device_code: string; user_code: string };
+    await db
+      .prepare("UPDATE device_codes SET expires_at = ? WHERE user_code_hash = ?")
+      .bind(Math.floor(Date.now() / 1000) - 10, await sha256Hex(normalizeUserCode(devExp.user_code)))
+      .run();
+    const expPoll = await worker.fetch(
+      new Request("https://auth.j7n.moe/oauth2/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+          device_code: devExp.device_code,
+          client_id: "j7n-ssh-cli",
+        }).toString(),
+      }),
+      env,
+    );
+    assert.equal(expPoll.status, 400);
+    assert.equal(((await expPoll.json()) as { error: string }).error, "expired_token");
+
+    // Stale MFA session redirected from /device
+    await db
+      .prepare("UPDATE sessions SET auth_time = ? WHERE user_id = ?")
+      .bind(Math.floor(Date.now() / 1000) - 7200, userId)
+      .run();
+    const staleDev = await worker.fetch(
+      new Request("https://auth.j7n.moe/device", { headers: { Cookie: cookieHeader(jar) } }),
+      env,
+    );
+    assert.equal(staleDev.status, 302);
+    assert.ok((staleDev.headers.get("Location") ?? "").startsWith("/login?return_to="));
+  });
+
+  it("signs valid OpenSSH Ed25519 certs verified by ssh-keygen -L -f, enforces principals/TTL/fresh MFA, and revokes", async () => {
+    const { db, env, adminToken, encryptionKey, sshPubRaw, userPubOpenSsh } =
+      await createSshTestHarness();
+
+    const expectedCaFp = await computeOpenSshFingerprint(sshPubRaw);
+
+    // GET /api/ssh/ca.pub
+    const caRes = await worker.fetch(new Request("https://auth.j7n.moe/api/ssh/ca.pub"), env);
+    assert.equal(caRes.status, 200);
+    assert.ok((caRes.headers.get("Content-Type") ?? "").startsWith("text/plain"));
+    const caPubText = await caRes.text();
+    assert.ok(caPubText.startsWith("ssh-ed25519 "));
+
+    // Create admin & non-admin users
+    const adminUserRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/admin/users", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "admin@j7n.moe",
+          username: "jacob",
+          displayName: "Jacob",
+          groups: ["admins", "j7n-access"],
+        }),
+      }),
+      env,
+    );
+    const { id: adminUserId } = (await adminUserRes.json()) as { id: string };
+
+    const guestUserRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/admin/users", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "guest@j7n.moe",
+          username: "guest",
+          displayName: "Guest",
+          groups: ["j7n-access"],
+        }),
+      }),
+      env,
+    );
+    const { id: guestUserId } = (await guestUserRes.json()) as { id: string };
+
+    // Mint admin SSH cert via admin API & validate with ssh-keygen -L -f
+    const mintRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/admin/ssh/mint", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "admin@j7n.moe",
+          publicKey: userPubOpenSsh,
+          principals: ["j7n-ssh-root"],
+          ttlSeconds: 999_999, // clamped to 43200
+        }),
+      }),
+      env,
+    );
+    assert.equal(mintRes.status, 200);
+    const minted = (await mintRes.json()) as {
+      serial: number;
+      certificate: string;
+      principals: string[];
+      validAfter: number;
+      validBefore: number;
+    };
+    assert.equal(minted.serial, 1);
+    assert.deepEqual(minted.principals, ["j7n-ssh-root"]);
+    assert.equal(minted.validBefore - (minted.validAfter + 60), 43_200);
+
+    const tmp = mkdtempSync(join(tmpdir(), "j7n-ssh-cert-test-"));
+    try {
+      const caPath = join(tmp, "ca.pub");
+      const certPath = join(tmp, "id_ed25519-cert.pub");
+      writeFileSync(caPath, caPubText);
+      writeFileSync(certPath, minted.certificate);
+      const caFpOut = execFileSync("ssh-keygen", ["-lf", caPath], { encoding: "utf8" });
+      assert.ok(caFpOut.includes(expectedCaFp));
+      const certInfo = execFileSync("ssh-keygen", ["-L", "-f", certPath], { encoding: "utf8" });
+      assert.ok(certInfo.includes("Type: ssh-ed25519-cert-v01@openssh.com user certificate"));
+      assert.ok(certInfo.includes(`Signing CA: ED25519 ${expectedCaFp}`));
+      assert.ok(certInfo.includes("Serial: 1"));
+      assert.ok(certInfo.includes("j7n-ssh-root"));
+      assert.ok(certInfo.includes("permit-pty"));
+      assert.ok(certInfo.includes("permit-user-rc"));
+      assert.ok(certInfo.includes("permit-agent-forwarding"));
+      assert.ok(certInfo.includes("permit-port-forwarding"));
+      assert.ok(!certInfo.includes("permit-X11-forwarding"));
+
+      // Non-admin Bearer token signing: only ubuntu/guest allowed, no forwarding extensions
+      const guestToken = randomToken(32);
+      const now = Math.floor(Date.now() / 1000);
+      await db
+        .prepare(
+          "INSERT INTO access_tokens (id, token_hash, user_id, client_id, scope, amr_json, auth_time, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(
+          "tok-guest",
+          await sha256Hex(guestToken),
+          guestUserId,
+          "j7n-ssh-cli",
+          "openid ssh:sign",
+          JSON.stringify(["pwd", "otp"]),
+          now,
+          now + 600,
+          new Date().toISOString(),
+        )
+        .run();
+
+      const denyRootRes = await worker.fetch(
+        new Request("https://auth.j7n.moe/api/ssh/sign", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${guestToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ publicKey: userPubOpenSsh, principals: ["j7n-ssh-root"] }),
+        }),
+        env,
+      );
+      assert.equal(denyRootRes.status, 403);
+
+      const guestSignRes = await worker.fetch(
+        new Request("https://auth.j7n.moe/api/ssh/sign", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${guestToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ publicKey: userPubOpenSsh, ttlSeconds: 5 }), // clamped to 60
+        }),
+        env,
+      );
+      assert.equal(guestSignRes.status, 200);
+      const guestCert = (await guestSignRes.json()) as {
+        serial: number;
+        certificate: string;
+        principals: string[];
+        validAfter: number;
+        validBefore: number;
+      };
+      assert.equal(guestCert.serial, 2);
+      assert.deepEqual(guestCert.principals, ["ubuntu", "guest"]);
+      assert.equal(guestCert.validBefore - (guestCert.validAfter + 60), 60);
+
+      const guestCertPath = join(tmp, "guest-cert.pub");
+      writeFileSync(guestCertPath, guestCert.certificate);
+      const guestInfo = execFileSync("ssh-keygen", ["-L", "-f", guestCertPath], { encoding: "utf8" });
+      assert.ok(guestInfo.includes("ubuntu"));
+      assert.ok(guestInfo.includes("guest"));
+      assert.ok(!guestInfo.includes("j7n-ssh-root"));
+      assert.ok(!guestInfo.includes("permit-agent-forwarding"));
+      assert.ok(!guestInfo.includes("permit-port-forwarding"));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // Stale MFA on /api/account/ssh/sign for admin -> 403
+    const staleSess = randomToken(32);
+    const csrf = randomToken(32);
+    await db
+      .prepare(
+        "INSERT INTO sessions (id, token_hash, user_id, purpose, amr_json, auth_time, expires_at, created_at) VALUES (?, ?, ?, 'sso', ?, ?, ?, ?)",
+      )
+      .bind(
+        "sess-stale",
+        await sha256Hex(staleSess),
+        adminUserId,
+        JSON.stringify(["pwd", "otp"]),
+        Math.floor(Date.now() / 1000) - 7200,
+        Math.floor(Date.now() / 1000) + 3600,
+        new Date().toISOString(),
+      )
+      .run();
+    const stalePortalSign = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/account/ssh/sign", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf,
+          Cookie: `__Host-sso_sess=${encodeURIComponent(staleSess)}; __Host-csrf=${encodeURIComponent(csrf)}`,
+        },
+        body: JSON.stringify({ publicKey: userPubOpenSsh }),
+      }),
+      env,
+    );
+    assert.equal(stalePortalSign.status, 403);
+
+    // Revoke serial 1 and confirm in /api/ssh/revoked-serials & /api/admin/ssh/certs
+    const revRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/admin/ssh/revoke", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ serial: 1, reason: "test_complete" }),
+      }),
+      env,
+    );
+    assert.equal(revRes.status, 200);
+
+    const revListRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/revoked-serials"),
+      env,
+    );
+    assert.equal(revListRes.status, 200);
+    const revList = (await revListRes.json()) as { revokedSerials: number[]; generatedAt: string };
+    assert.deepEqual(revList.revokedSerials, [1]);
+
+    const listRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/admin/ssh/certs", {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      }),
+      env,
+    );
+    assert.equal(listRes.status, 200);
+    const listBody = (await listRes.json()) as { certs: Array<{ serial: number; revokedAt: string | null }> };
+    assert.equal(listBody.certs.length, 2);
+    assert.ok(listBody.certs.find((c) => c.serial === 1)?.revokedAt);
+
+    // Avoid unused warning for encryptionKey
+    assert.ok(encryptionKey.length > 0);
+  });
+});
+
+describe("Router agent SSH web approval (DO long-poll + least privilege + OTC isolation)", () => {
+  it("resolves target user principals strictly by group", () => {
+    assert.deepEqual(resolveTargetUserPrincipals(["admins", "j7n-access"], "jacob", "root"), {
+      ok: true,
+      principals: ["j7n-ssh-root"],
+      isAdminGrant: true,
+    });
+    assert.deepEqual(resolveTargetUserPrincipals(["admins", "j7n-access"], "jacob", "ubuntu"), {
+      ok: true,
+      principals: ["ubuntu", "j7n-ssh-admins"],
+      isAdminGrant: true,
+    });
+    assert.deepEqual(resolveTargetUserPrincipals(["j7n-access"], "guest", "ubuntu"), {
+      ok: true,
+      principals: ["ubuntu"],
+      isAdminGrant: false,
+    });
+    assert.equal(resolveTargetUserPrincipals(["j7n-access"], "guest", "root").ok, false);
+  });
+
+  it("enforces agent bearer auth (401/503), wakes long-poll immediately on approve, verifies cert with ssh-keygen -L, and blocks re-consume", async () => {
+    const { db, env, adminToken, sshAgentToken, userPubOpenSsh } = await createSshTestHarness();
+
+    // 503 when SSH_AGENT_TOKEN_HASH is unset
+    const unconfEnv: Env = { ...env, SSH_AGENT_TOKEN_HASH: undefined };
+    const unconfRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/agent/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      unconfEnv,
+    );
+    assert.equal(unconfRes.status, 503);
+
+    // 401 on missing/wrong bearer
+    const noAuthRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/agent/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      env,
+    );
+    assert.equal(noAuthRes.status, 401);
+
+    const badAuthRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/agent/session", {
+        method: "POST",
+        headers: { Authorization: "Bearer wrong-token", "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      env,
+    );
+    assert.equal(badAuthRes.status, 401);
+
+    // Create admin user & fresh trusted MFA session
+    const adminCreate = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/admin/users", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "admin@j7n.moe",
+          username: "jacob",
+          displayName: "Jacob",
+          groups: ["admins", "j7n-access"],
+        }),
+      }),
+      env,
+    );
+    const { id: adminUserId } = (await adminCreate.json()) as { id: string };
+    const adminSess = randomToken(32);
+    const csrf = randomToken(32);
+    const nowSec = Math.floor(Date.now() / 1000);
+    await db
+      .prepare(
+        "INSERT INTO sessions (id, token_hash, user_id, purpose, amr_json, auth_time, expires_at, created_at) VALUES (?, ?, ?, 'sso', ?, ?, ?, ?)",
+      )
+      .bind(
+        "sess-admin-ssh",
+        await sha256Hex(adminSess),
+        adminUserId,
+        JSON.stringify(["passkey", "hwk"]),
+        nowSec,
+        nowSec + 3600,
+        new Date().toISOString(),
+      )
+      .run();
+
+    // Start router agent session
+    const createSessRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/agent/session", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sshAgentToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          routerName: "akld1",
+          targetUser: "root",
+          clientIp: "198.51.100.42",
+          clientVersion: "SSH-2.0-OpenSSH_9.6",
+          publicKey: userPubOpenSsh,
+        }),
+      }),
+      env,
+    );
+    assert.equal(createSessRes.status, 201);
+    const created = (await createSessRes.json()) as {
+      code: string;
+      url: string;
+      pollToken: string;
+      expiresIn: number;
+    };
+    assert.match(created.code, /^[BCDFGHJKLMNPQRSTVWXZ23456789]{4}-[BCDFGHJKLMNPQRSTVWXZ23456789]{4}$/);
+    assert.equal(created.url, `https://auth.j7n.moe/ssh/${created.code}`);
+    assert.equal(created.expiresIn, 300);
+
+    // GET /ssh/:code redirects when unauthenticated
+    const unauthPageRes = await worker.fetch(
+      new Request(`https://auth.j7n.moe/ssh/${created.code}`),
+      env,
+    );
+    assert.equal(unauthPageRes.status, 302);
+    assert.equal(
+      unauthPageRes.headers.get("location"),
+      `/login?return_to=${encodeURIComponent(`/ssh/${created.code}`)}`,
+    );
+
+    // GET /ssh/:code shows router/account/IP mismatch warning for authenticated browser
+    const pageRes = await worker.fetch(
+      new Request(`https://auth.j7n.moe/ssh/${created.code}`, {
+        headers: {
+          "cf-connecting-ip": "203.0.113.99",
+          Cookie: `__Host-sso_sess=${encodeURIComponent(adminSess)}; __Host-csrf=${encodeURIComponent(csrf)}`,
+        },
+      }),
+      env,
+    );
+    assert.equal(pageRes.status, 200);
+    const pageHtml = await pageRes.text();
+    assert.ok(pageHtml.includes("akld1"));
+    assert.ok(pageHtml.includes("198.51.100.42"));
+    assert.ok(pageHtml.includes("203.0.113.99"));
+    assert.ok(pageHtml.includes("alert-warning"));
+
+    // Launch concurrent waitSshSession (5s max) WITHOUT awaiting yet
+    const waitStart = Date.now();
+    const waitPromise = worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/agent/wait", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sshAgentToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          code: created.code,
+          pollToken: created.pollToken,
+          waitMs: 5000,
+        }),
+      }),
+      env,
+    );
+
+    // Brief yield to ensure waiter is registered before approval
+    await new Promise((r) => setTimeout(r, 25));
+
+    const approveRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/web/approve", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf,
+          Cookie: `__Host-sso_sess=${encodeURIComponent(adminSess)}; __Host-csrf=${encodeURIComponent(csrf)}`,
+        },
+        body: JSON.stringify({ code: created.code }),
+      }),
+      env,
+    );
+    assert.equal(approveRes.status, 200);
+
+    const waitRes = await waitPromise;
+    const elapsedMs = Date.now() - waitStart;
+    assert.equal(waitRes.status, 200);
+    assert.ok(elapsedMs < 500, `Expected immediate wake-up (<500ms), got ${elapsedMs}ms`);
+
+    const waitBody = (await waitRes.json()) as {
+      status: string;
+      certificate: string;
+      serial: number;
+      email: string;
+      principals: string[];
+      validAfter: number;
+      validBefore: number;
+    };
+    assert.equal(waitBody.status, "approved");
+    assert.equal(waitBody.email, "admin@j7n.moe");
+    assert.deepEqual(waitBody.principals, ["j7n-ssh-root"]);
+    assert.equal(waitBody.validBefore - waitBody.validAfter, 180); // 60s skew + 120s TTL
+
+    // Verify signed certificate using ssh-keygen -L -f
+    const tmp = mkdtempSync(join(tmpdir(), "j7n-agent-cert-"));
+    try {
+      const certFile = join(tmp, "id_ed25519-cert.pub");
+      writeFileSync(certFile, waitBody.certificate, "utf8");
+      const out = execFileSync("ssh-keygen", ["-L", "-f", certFile], { encoding: "utf8" });
+      assert.ok(out.includes("Type: ssh-ed25519-cert-v01@openssh.com user certificate"));
+      assert.ok(out.includes("host=akld1"));
+      assert.ok(out.includes("j7n-ssh-root"));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // Second wait call must NOT re-consume certificate
+    const replayWait = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/agent/wait", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${sshAgentToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          code: created.code,
+          pollToken: created.pollToken,
+          waitMs: 0,
+        }),
+      }),
+      env,
+    );
+    assert.equal(replayWait.status, 404);
+  });
+
+  it("enforces non-admin least privilege and rejects untrusted OTC sessions", async () => {
+    const { db, env, adminToken, sshAgentToken, userPubOpenSsh } = await createSshTestHarness();
+
+    const guestCreate = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/admin/users", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "guest@j7n.moe",
+          username: "guest",
+          displayName: "Guest",
+          groups: ["j7n-access"],
+        }),
+      }),
+      env,
+    );
+    const { id: guestId } = (await guestCreate.json()) as { id: string };
+    const guestSess = randomToken(32);
+    const otcSess = randomToken(32);
+    const csrf = randomToken(32);
+    const nowSec = Math.floor(Date.now() / 1000);
+    await db
+      .prepare(
+        "INSERT INTO sessions (id, token_hash, user_id, purpose, amr_json, auth_time, expires_at, created_at) VALUES (?, ?, ?, 'sso', ?, ?, ?, ?)",
+      )
+      .bind("sess-guest", await sha256Hex(guestSess), guestId, JSON.stringify(["otp"]), nowSec, nowSec + 3600, new Date().toISOString())
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO sessions (id, token_hash, user_id, purpose, amr_json, auth_time, expires_at, created_at) VALUES (?, ?, ?, 'sso', ?, ?, ?, ?)",
+      )
+      .bind("sess-otc", await sha256Hex(otcSess), guestId, JSON.stringify(["otc"]), nowSec, nowSec + 3600, new Date().toISOString())
+      .run();
+
+    // Session targeting root
+    const rootSessRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/agent/session", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${sshAgentToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          routerName: "mtrl2",
+          targetUser: "root",
+          clientIp: "198.51.100.10",
+          clientVersion: "SSH-2.0-OpenSSH_8.2",
+          publicKey: userPubOpenSsh,
+        }),
+      }),
+      env,
+    );
+    const rootSess = (await rootSessRes.json()) as { code: string; pollToken: string };
+
+    // Untrusted OTC session redirected on GET /ssh/:code and 403 on POST /api/ssh/web/approve
+    const otcGet = await worker.fetch(
+      new Request(`https://auth.j7n.moe/ssh/${rootSess.code}`, {
+        headers: { Cookie: `__Host-sso_sess=${encodeURIComponent(otcSess)}` },
+      }),
+      env,
+    );
+    assert.equal(otcGet.status, 302);
+    const otcPost = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/web/approve", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf,
+          Cookie: `__Host-sso_sess=${encodeURIComponent(otcSess)}; __Host-csrf=${encodeURIComponent(csrf)}`,
+        },
+        body: JSON.stringify({ code: rootSess.code }),
+      }),
+      env,
+    );
+    assert.equal(otcPost.status, 403);
+
+    // Non-admin guest cannot approve root
+    const guestRootApprove = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/web/approve", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf,
+          Cookie: `__Host-sso_sess=${encodeURIComponent(guestSess)}; __Host-csrf=${encodeURIComponent(csrf)}`,
+        },
+        body: JSON.stringify({ code: rootSess.code }),
+      }),
+      env,
+    );
+    assert.equal(guestRootApprove.status, 403);
+
+    // Non-admin guest CAN approve ubuntu
+    const ubuntuSessRes = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/agent/session", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${sshAgentToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          routerName: "mtrl2",
+          targetUser: "ubuntu",
+          clientIp: "198.51.100.10",
+          clientVersion: "SSH-2.0-OpenSSH_8.2",
+          publicKey: userPubOpenSsh,
+        }),
+      }),
+      env,
+    );
+    const ubuntuSess = (await ubuntuSessRes.json()) as { code: string; pollToken: string };
+    const guestUbuntuApprove = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/web/approve", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf,
+          Cookie: `__Host-sso_sess=${encodeURIComponent(guestSess)}; __Host-csrf=${encodeURIComponent(csrf)}`,
+        },
+        body: JSON.stringify({ code: ubuntuSess.code }),
+      }),
+      env,
+    );
+    assert.equal(guestUbuntuApprove.status, 200);
+    const ubuntuWait = await worker.fetch(
+      new Request("https://auth.j7n.moe/api/ssh/agent/wait", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${sshAgentToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ code: ubuntuSess.code, pollToken: ubuntuSess.pollToken, waitMs: 0 }),
+      }),
+      env,
+    );
+    const ubuntuBody = (await ubuntuWait.json()) as { status: string; principals: string[] };
+    assert.equal(ubuntuBody.status, "approved");
+    assert.deepEqual(ubuntuBody.principals, ["ubuntu"]);
+  });
+});

@@ -1,0 +1,40 @@
+# Non-invasive OpenSSH client snippet example (RFC 5737 / RFC 3849 documentation addresses).
+# Copy to docs/ssh-examples/routers_ssh_config (gitignored) and fill in your real hosts,
+# then add `Include ~/cf-zero-trust/docs/ssh-examples/routers_ssh_config` near the top
+# of your ~/.ssh/config.
+#
+# Two zero-trust login options (existing port 22 authorized_keys remain untouched):
+#   1. Binary-free (zero client tools): `ssh -p 2222 root@<router-wan-ip>`
+#      (or `scp -P 2222`, `sftp -P 2222`). Prints an `https://auth.j7n.moe/ssh/XXXX-YYYY`
+#      approval URL and ANSI QR code to stderr (keep default LogLevel=INFO; do not pass
+#      LogLevel=ERROR). Uses j7n-ssh-agent on TCP :2222.
+#   2. Ephemeral cert CLI: run `j7n-ssh login` first to mint ~/.ssh/j7n_ephemeral_ed25519-cert.pub
+#      and connect via the `router-*` aliases below.
+
+# ---------------------------------------------------------------------------
+# Public-IP routers — direct WAN SSH
+# ---------------------------------------------------------------------------
+Host router-1
+    HostName 203.0.113.10
+
+Host router-2
+    HostName 203.0.113.11
+    # Internal IPv6 example: 2001:db8::10
+
+# ---------------------------------------------------------------------------
+# NATed routers — SSH via Cloudflare Tunnel (cloudflared)
+# ---------------------------------------------------------------------------
+Host router-nat-1
+    HostName router1-ssh.example.com
+    ProxyCommand /usr/local/bin/cloudflared access ssh --hostname %h
+
+# ---------------------------------------------------------------------------
+# Shared ephemeral cert defaults for all router-* aliases
+# ---------------------------------------------------------------------------
+Host router-*
+    User root
+    IdentityFile ~/.ssh/j7n_ephemeral_ed25519
+    CertificateFile ~/.ssh/j7n_ephemeral_ed25519-cert.pub
+    IdentitiesOnly yes
+    ServerAliveInterval 30
+    ServerAliveCountMax 3

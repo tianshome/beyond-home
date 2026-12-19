@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache-dependency-path: agent/go.sum
+
+      - name: Lint installer script
+        run: bash -n scripts/install.sh
+
+      - name: Typecheck and test Worker
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+      - name: Test and build j7n-ssh-agent
+        run: |
+          cd agent
+          go test -v ./...
+          SKIP_LOCAL_ASSETS=1 ./build.sh
+
+      - name: Upload j7n-ssh-agent artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: j7n-ssh-agent-dist
+          path: |
+            agent/dist/*
+            scripts/install.sh
+          if-no-files-found: error

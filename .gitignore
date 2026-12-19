@@ -1,0 +1,15 @@
+.env*
+!.env.example
+.secrets/
+node_modules/
+.cf/
+.cloudflare/
+.wrangler/
+dist/
+agent/dist/
+infra/state.json
+infra/local.config.json
+infra/pre-rollout-snapshot.json
+infra/pre-ssh-tunnels-snapshot.json
+docs/ssh-examples/routers_ssh_config
+*.log

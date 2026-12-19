@@ -1,0 +1,787 @@
+import { randomId, sha256Hex } from "./crypto.ts";
+import type {
+  AccessTokenRow,
+  AuthCoordinatorStub,
+  D1DatabaseLike,
+  DeviceCodeRow,
+  Env,
+  GroupRow,
+  InviteTokenRow,
+  OidcClientRow,
+  OneTimeCodeRow,
+  OneTimeCodeWithSessionRow,
+  RecoveryCodeRow,
+  SessionRow,
+  SshCertAuditRow,
+  UserRow,
+  WebAuthnCredentialRow,
+} from "./types.ts";
+
+export function getIpCoordinator(env: Env, clientIp: string): AuthCoordinatorStub {
+  const normalized = (clientIp || "unknown").trim().toLowerCase();
+  return env.AUTH_COORDINATOR.getByName(`ip:${normalized}`);
+}
+
+export function getUserCoordinator(env: Env, userIdOrIdentifier: string): AuthCoordinatorStub {
+  const normalized = userIdOrIdentifier.trim().toLowerCase();
+  return env.AUTH_COORDINATOR.getByName(`user:${normalized}`);
+}
+
+export async function getCodeCoordinator(env: Env, codeHash: string): Promise<AuthCoordinatorStub> {
+  const prefix = codeHash.slice(0, 12);
+  return env.AUTH_COORDINATOR.getByName(`code:${prefix}`);
+}
+
+export async function getChallengeCoordinator(
+  env: Env,
+  challengeId: string,
+): Promise<AuthCoordinatorStub> {
+  const digest = await sha256Hex(challengeId);
+  return env.AUTH_COORDINATOR.getByName(`code:${digest.slice(0, 12)}`);
+}
+
+export function getSshSessionCoordinator(env: Env, normalizedCode: string): AuthCoordinatorStub {
+  return env.AUTH_COORDINATOR.getByName(`ssh:${normalizedCode}`);
+}
+
+export async function findUserByIdentifier(
+  db: D1DatabaseLike,
+  identifier: string,
+): Promise<UserRow | null> {
+  const trimmed = identifier.trim();
+  if (!trimmed) return null;
+  return db
+    .prepare(
+      "SELECT * FROM users WHERE (email = ? OR username = ?) AND status = 'active' LIMIT 1",
+    )
+    .bind(trimmed, trimmed)
+    .first<UserRow>();
+}
+
+export async function findUserById(db: D1DatabaseLike, userId: string): Promise<UserRow | null> {
+  return db
+    .prepare("SELECT * FROM users WHERE id = ? LIMIT 1")
+    .bind(userId)
+    .first<UserRow>();
+}
+
+export async function getUserGroups(db: D1DatabaseLike, userId: string): Promise<string[]> {
+  const res = await db
+    .prepare(
+      `SELECT g.name FROM groups g
+       INNER JOIN user_groups ug ON ug.group_id = g.id
+       WHERE ug.user_id = ?
+       ORDER BY g.name ASC`,
+    )
+    .bind(userId)
+    .all<{ name: string }>();
+  return res.results.map((r) => r.name);
+}
+
+export async function listUserCredentials(
+  db: D1DatabaseLike,
+  userId: string,
+): Promise<WebAuthnCredentialRow[]> {
+  const res = await db
+    .prepare(
+      "SELECT * FROM webauthn_credentials WHERE user_id = ? ORDER BY created_at ASC",
+    )
+    .bind(userId)
+    .all<WebAuthnCredentialRow>();
+  return res.results;
+}
+
+export async function findCredentialById(
+  db: D1DatabaseLike,
+  credentialId: string,
+): Promise<WebAuthnCredentialRow | null> {
+  return db
+    .prepare("SELECT * FROM webauthn_credentials WHERE id = ? LIMIT 1")
+    .bind(credentialId)
+    .first<WebAuthnCredentialRow>();
+}
+
+export async function findOidcClient(
+  db: D1DatabaseLike,
+  clientId: string,
+): Promise<OidcClientRow | null> {
+  return db
+    .prepare("SELECT * FROM oidc_clients WHERE client_id = ? LIMIT 1")
+    .bind(clientId)
+    .first<OidcClientRow>();
+}
+
+export async function createSession(
+  db: D1DatabaseLike,
+  opts: {
+    id?: string;
+    tokenHash: string;
+    userId: string;
+    purpose: "sso" | "enroll";
+    amr: string[];
+    authTime: number;
+    expiresAt: number;
+    ipAddress: string | null;
+    userAgent: string | null;
+  },
+): Promise<string> {
+  const id = opts.id ?? randomId();
+  await db
+    .prepare(
+      `INSERT INTO sessions (id, token_hash, user_id, purpose, amr_json, auth_time, expires_at, created_at, ip_address, user_agent)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      id,
+      opts.tokenHash,
+      opts.userId,
+      opts.purpose,
+      JSON.stringify(opts.amr),
+      opts.authTime,
+      opts.expiresAt,
+      new Date().toISOString(),
+      opts.ipAddress,
+      opts.userAgent ? opts.userAgent.slice(0, 256) : null,
+    )
+    .run();
+  return id;
+}
+
+export async function findActiveSession(
+  db: D1DatabaseLike,
+  tokenHash: string,
+  purpose: "sso" | "enroll",
+  nowSeconds = Math.floor(Date.now() / 1000),
+): Promise<SessionRow | null> {
+  return db
+    .prepare(
+      "SELECT * FROM sessions WHERE token_hash = ? AND purpose = ? AND expires_at > ? LIMIT 1",
+    )
+    .bind(tokenHash, purpose, nowSeconds)
+    .first<SessionRow>();
+}
+
+export async function deleteSessionByHash(
+  db: D1DatabaseLike,
+  tokenHash: string,
+): Promise<void> {
+  await db.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(tokenHash).run();
+}
+
+export async function deleteAllUserSessions(db: D1DatabaseLike, userId: string): Promise<void> {
+  await db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
+}
+
+export async function listActiveUserSessions(
+  db: D1DatabaseLike,
+  userId: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): Promise<SessionRow[]> {
+  const res = await db
+    .prepare(
+      `SELECT * FROM sessions
+       WHERE user_id = ? AND purpose = 'sso' AND expires_at > ?
+       ORDER BY created_at DESC`,
+    )
+    .bind(userId, nowSeconds)
+    .all<SessionRow>();
+  return res.results;
+}
+
+export async function deleteUserSessionById(
+  db: D1DatabaseLike,
+  userId: string,
+  sessionId: string,
+): Promise<boolean> {
+  const res = await db
+    .prepare("DELETE FROM sessions WHERE id = ? AND user_id = ?")
+    .bind(sessionId, userId)
+    .run();
+  return res.meta.changes > 0;
+}
+
+export async function deleteOtherUserSessions(
+  db: D1DatabaseLike,
+  userId: string,
+  keepSessionId: string,
+): Promise<number> {
+  const res = await db
+    .prepare("DELETE FROM sessions WHERE user_id = ? AND purpose = 'sso' AND id != ?")
+    .bind(userId, keepSessionId)
+    .run();
+  return res.meta.changes;
+}
+
+export async function createOneTimeCode(
+  db: D1DatabaseLike,
+  opts: {
+    codeHash: string;
+    codePrefix: string;
+    userId: string;
+    label: string;
+    codeTtlSeconds: number;
+    sessionTtlSeconds: number;
+    expiresAt: number;
+    createdBySessionId: string | null;
+    createdByIp: string | null;
+  },
+): Promise<{ id: string; createdAt: string }> {
+  const id = randomId();
+  const createdAt = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO one_time_codes (
+         id, code_hash, code_prefix, user_id, label,
+         code_ttl_seconds, session_ttl_seconds, expires_at,
+         created_by_session_id, created_by_ip, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      id,
+      opts.codeHash,
+      opts.codePrefix,
+      opts.userId,
+      opts.label,
+      opts.codeTtlSeconds,
+      opts.sessionTtlSeconds,
+      opts.expiresAt,
+      opts.createdBySessionId,
+      opts.createdByIp,
+      createdAt,
+    )
+    .run();
+  return { id, createdAt };
+}
+
+export async function findOneTimeCodeByHash(
+  db: D1DatabaseLike,
+  codeHash: string,
+): Promise<OneTimeCodeRow | null> {
+  return db
+    .prepare("SELECT * FROM one_time_codes WHERE code_hash = ? LIMIT 1")
+    .bind(codeHash)
+    .first<OneTimeCodeRow>();
+}
+
+export async function findOneTimeCodeById(
+  db: D1DatabaseLike,
+  id: string,
+): Promise<OneTimeCodeRow | null> {
+  return db
+    .prepare("SELECT * FROM one_time_codes WHERE id = ? LIMIT 1")
+    .bind(id)
+    .first<OneTimeCodeRow>();
+}
+
+export async function consumeOneTimeCode(
+  db: D1DatabaseLike,
+  opts: {
+    id: string;
+    sessionId: string;
+    ipAddress: string | null;
+    userAgent: string | null;
+    nowSeconds: number;
+  },
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `UPDATE one_time_codes
+       SET used_at = ?, used_by_ip = ?, used_by_ua = ?, issued_session_id = ?
+       WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+    )
+    .bind(
+      new Date().toISOString(),
+      opts.ipAddress,
+      opts.userAgent ? opts.userAgent.slice(0, 256) : null,
+      opts.sessionId,
+      opts.id,
+      opts.nowSeconds,
+    )
+    .run();
+  return res.meta.changes === 1;
+}
+
+export async function listUserOneTimeCodes(
+  db: D1DatabaseLike,
+  userId: string,
+  limit = 20,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): Promise<OneTimeCodeWithSessionRow[]> {
+  const boundedLimit = Math.min(Math.max(limit, 1), 100);
+  const res = await db
+    .prepare(
+      `SELECT otc.*, s.expires_at AS active_session_expires_at
+       FROM one_time_codes otc
+       LEFT JOIN sessions s ON s.id = otc.issued_session_id AND s.expires_at > ?
+       WHERE otc.user_id = ?
+       ORDER BY otc.created_at DESC
+       LIMIT ?`,
+    )
+    .bind(nowSeconds, userId, boundedLimit)
+    .all<OneTimeCodeWithSessionRow>();
+  return res.results;
+}
+
+export async function listOneTimeCodesAdmin(
+  db: D1DatabaseLike,
+  opts: { userId?: string; limit?: number } = {},
+  nowSeconds = Math.floor(Date.now() / 1000),
+): Promise<OneTimeCodeWithSessionRow[]> {
+  const boundedLimit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+  if (opts.userId) {
+    return listUserOneTimeCodes(db, opts.userId, boundedLimit, nowSeconds);
+  }
+  const res = await db
+    .prepare(
+      `SELECT otc.*, s.expires_at AS active_session_expires_at
+       FROM one_time_codes otc
+       LEFT JOIN sessions s ON s.id = otc.issued_session_id AND s.expires_at > ?
+       ORDER BY otc.created_at DESC
+       LIMIT ?`,
+    )
+    .bind(nowSeconds, boundedLimit)
+    .all<OneTimeCodeWithSessionRow>();
+  return res.results;
+}
+
+export async function revokeOneTimeCode(
+  db: D1DatabaseLike,
+  opts: { id: string; userId?: string },
+): Promise<{ ok: boolean; deletedSession: boolean; row?: OneTimeCodeRow }> {
+  const row = await findOneTimeCodeById(db, opts.id);
+  if (!row || (opts.userId && row.user_id !== opts.userId)) {
+    return { ok: false, deletedSession: false };
+  }
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare("UPDATE one_time_codes SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?")
+    .bind(nowIso, row.id)
+    .run();
+  let deletedSession = false;
+  if (row.issued_session_id) {
+    const delRes = await db
+      .prepare("DELETE FROM sessions WHERE id = ? AND user_id = ?")
+      .bind(row.issued_session_id, row.user_id)
+      .run();
+    deletedSession = delRes.meta.changes > 0;
+  }
+  return { ok: true, deletedSession, row };
+}
+
+export async function storeAccessToken(
+  db: D1DatabaseLike,
+  opts: {
+    tokenHash: string;
+    userId: string;
+    clientId: string;
+    scope: string;
+    amr: string[];
+    authTime?: number;
+    expiresAt: number;
+  },
+): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO access_tokens (id, token_hash, user_id, client_id, scope, amr_json, auth_time, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      randomId(),
+      opts.tokenHash,
+      opts.userId,
+      opts.clientId,
+      opts.scope,
+      JSON.stringify(opts.amr),
+      opts.authTime ?? Math.floor(Date.now() / 1000),
+      opts.expiresAt,
+      new Date().toISOString(),
+    )
+    .run();
+}
+
+export async function findActiveAccessToken(
+  db: D1DatabaseLike,
+  tokenHash: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): Promise<AccessTokenRow | null> {
+  return db
+    .prepare("SELECT * FROM access_tokens WHERE token_hash = ? AND expires_at > ? LIMIT 1")
+    .bind(tokenHash, nowSeconds)
+    .first<AccessTokenRow>();
+}
+
+export async function findValidInviteToken(
+  db: D1DatabaseLike,
+  tokenHash: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): Promise<InviteTokenRow | null> {
+  return db
+    .prepare(
+      "SELECT * FROM invite_tokens WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? LIMIT 1",
+    )
+    .bind(tokenHash, nowSeconds)
+    .first<InviteTokenRow>();
+}
+
+export async function markInviteTokenUsed(
+  db: D1DatabaseLike,
+  tokenId: string,
+): Promise<boolean> {
+  const res = await db
+    .prepare("UPDATE invite_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL")
+    .bind(new Date().toISOString(), tokenId)
+    .run();
+  return res.meta.changes > 0;
+}
+
+export async function updateTotpLastStepIfGreater(
+  db: D1DatabaseLike,
+  userId: string,
+  step: number,
+): Promise<boolean> {
+  const res = await db
+    .prepare("UPDATE users SET totp_last_step = ?, updated_at = ? WHERE id = ? AND totp_last_step < ?")
+    .bind(step, new Date().toISOString(), userId, step)
+    .run();
+  return res.meta.changes > 0;
+}
+
+export async function consumeRecoveryCode(
+  db: D1DatabaseLike,
+  userId: string,
+  codeHash: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      "SELECT id FROM recovery_codes WHERE user_id = ? AND code_hash = ? AND used_at IS NULL LIMIT 1",
+    )
+    .bind(userId, codeHash)
+    .first<Pick<RecoveryCodeRow, "id">>();
+  if (!row) return false;
+  const res = await db
+    .prepare("UPDATE recovery_codes SET used_at = ? WHERE id = ? AND used_at IS NULL")
+    .bind(new Date().toISOString(), row.id)
+    .run();
+  return res.meta.changes > 0;
+}
+
+export async function countUnusedRecoveryCodes(
+  db: D1DatabaseLike,
+  userId: string,
+): Promise<number> {
+  const row = await db
+    .prepare("SELECT COUNT(*) AS cnt FROM recovery_codes WHERE user_id = ? AND used_at IS NULL")
+    .bind(userId)
+    .first<{ cnt: number }>();
+  return Number(row?.cnt ?? 0);
+}
+
+export async function replaceRecoveryCodes(
+  db: D1DatabaseLike,
+  userId: string,
+  codeHashes: string[],
+): Promise<void> {
+  const now = new Date().toISOString();
+  const stmts = [
+    db.prepare("DELETE FROM recovery_codes WHERE user_id = ?").bind(userId),
+    ...codeHashes.map((codeHash) =>
+      db
+        .prepare(
+          "INSERT INTO recovery_codes (id, user_id, code_hash, used_at, created_at) VALUES (?, ?, ?, NULL, ?)",
+        )
+        .bind(randomId(), userId, codeHash, now),
+    ),
+  ];
+  await db.batch(stmts);
+}
+
+export async function ensureGroup(
+  db: D1DatabaseLike,
+  name: string,
+  description = "",
+): Promise<GroupRow> {
+  const existing = await db
+    .prepare("SELECT * FROM groups WHERE name = ? LIMIT 1")
+    .bind(name)
+    .first<GroupRow>();
+  if (existing) return existing;
+  const id = randomId();
+  const createdAt = new Date().toISOString();
+  await db
+    .prepare("INSERT INTO groups (id, name, description, created_at) VALUES (?, ?, ?, ?)")
+    .bind(id, name, description, createdAt)
+    .run();
+  return { id, name, description, created_at: createdAt };
+}
+
+export async function assignUserToGroup(
+  db: D1DatabaseLike,
+  userId: string,
+  groupName: string,
+): Promise<void> {
+  const group = await ensureGroup(db, groupName);
+  await db
+    .prepare(
+      "INSERT OR IGNORE INTO user_groups (user_id, group_id, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(userId, group.id, new Date().toISOString())
+    .run();
+}
+
+export async function writeAuditLog(
+  db: D1DatabaseLike,
+  opts: {
+    eventType: string;
+    userId?: string | null;
+    actor?: string | null;
+    ipAddress?: string | null;
+    metadata?: Record<string, unknown>;
+  },
+): Promise<void> {
+  try {
+    await db
+      .prepare(
+        `INSERT INTO audit_logs (id, event_type, user_id, actor, ip_address, metadata_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        randomId(),
+        opts.eventType,
+        opts.userId ?? null,
+        opts.actor ?? null,
+        opts.ipAddress ?? null,
+        JSON.stringify(opts.metadata ?? {}),
+        new Date().toISOString(),
+      )
+      .run();
+  } catch {
+    // Audit log failures should not break auth responses.
+  }
+}
+
+export function parseJsonStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function createDeviceCode(
+  db: D1DatabaseLike,
+  opts: {
+    deviceCodeHash: string;
+    userCodeHash: string;
+    clientId: string;
+    scope: string;
+    ipAddress: string | null;
+    expiresAt: number;
+  },
+): Promise<string> {
+  const id = randomId();
+  await db
+    .prepare(
+      `INSERT INTO device_codes (id, device_code_hash, user_code_hash, client_id, scope, status, ip_address, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+    )
+    .bind(
+      id,
+      opts.deviceCodeHash,
+      opts.userCodeHash,
+      opts.clientId,
+      opts.scope,
+      opts.ipAddress,
+      opts.expiresAt,
+      new Date().toISOString(),
+    )
+    .run();
+  return id;
+}
+
+export async function findDeviceCodeByDeviceHash(
+  db: D1DatabaseLike,
+  deviceCodeHash: string,
+): Promise<DeviceCodeRow | null> {
+  return db
+    .prepare("SELECT * FROM device_codes WHERE device_code_hash = ? LIMIT 1")
+    .bind(deviceCodeHash)
+    .first<DeviceCodeRow>();
+}
+
+export async function findDeviceCodeByUserHash(
+  db: D1DatabaseLike,
+  userCodeHash: string,
+): Promise<DeviceCodeRow | null> {
+  return db
+    .prepare("SELECT * FROM device_codes WHERE user_code_hash = ? LIMIT 1")
+    .bind(userCodeHash)
+    .first<DeviceCodeRow>();
+}
+
+export async function updateDeviceCodePollTime(
+  db: D1DatabaseLike,
+  id: string,
+  polledAtMs: number,
+): Promise<void> {
+  await db
+    .prepare("UPDATE device_codes SET last_polled_at = ? WHERE id = ?")
+    .bind(polledAtMs, id)
+    .run();
+}
+
+export async function decideDeviceCode(
+  db: D1DatabaseLike,
+  opts: {
+    id: string;
+    decision: "approved" | "denied";
+    userId: string;
+    amr: string[];
+    authTime: number;
+    nowSeconds: number;
+  },
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `UPDATE device_codes
+       SET status = ?, user_id = ?, amr_json = ?, auth_time = ?
+       WHERE id = ? AND status = 'pending' AND expires_at > ?`,
+    )
+    .bind(
+      opts.decision,
+      opts.userId,
+      JSON.stringify(opts.amr),
+      opts.authTime,
+      opts.id,
+      opts.nowSeconds,
+    )
+    .run();
+  return res.meta.changes === 1;
+}
+
+export async function consumeApprovedDeviceCode(
+  db: D1DatabaseLike,
+  id: string,
+  nowSeconds: number,
+  polledAtMs: number,
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `UPDATE device_codes
+       SET status = 'consumed', last_polled_at = ?
+       WHERE id = ? AND status = 'approved' AND expires_at > ?`,
+    )
+    .bind(polledAtMs, id, nowSeconds)
+    .run();
+  return res.meta.changes === 1;
+}
+
+export async function allocateSshCertAuditRow(
+  db: D1DatabaseLike,
+  opts: {
+    userId: string;
+    principals: string[];
+    pubkeyFingerprint: string;
+    amr: string[];
+    issuedVia: string;
+    ipAddress: string | null;
+    validAfter: number;
+    validBefore: number;
+  },
+): Promise<number> {
+  const row = await db
+    .prepare(
+      `INSERT INTO ssh_cert_audit (user_id, key_id, principals_json, pubkey_fingerprint, amr_json, issued_via, ip_address, valid_after, valid_before, created_at)
+       VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+       RETURNING serial`,
+    )
+    .bind(
+      opts.userId,
+      JSON.stringify(opts.principals),
+      opts.pubkeyFingerprint,
+      JSON.stringify(opts.amr),
+      opts.issuedVia,
+      opts.ipAddress,
+      opts.validAfter,
+      opts.validBefore,
+      new Date().toISOString(),
+    )
+    .first<{ serial: number }>();
+  if (!row || !Number.isInteger(row.serial)) {
+    throw new Error("Failed to allocate monotonic SSH certificate serial");
+  }
+  return row.serial;
+}
+
+export async function updateSshCertKeyId(
+  db: D1DatabaseLike,
+  serial: number,
+  keyId: string,
+): Promise<void> {
+  await db
+    .prepare("UPDATE ssh_cert_audit SET key_id = ? WHERE serial = ?")
+    .bind(keyId, serial)
+    .run();
+}
+
+export async function revokeSshCertBySerial(
+  db: D1DatabaseLike,
+  serial: number,
+  reason: string,
+): Promise<{ ok: boolean; revokedAt?: string }> {
+  const revokedAt = new Date().toISOString();
+  const res = await db
+    .prepare(
+      "UPDATE ssh_cert_audit SET revoked_at = ?, revoke_reason = ? WHERE serial = ? AND revoked_at IS NULL",
+    )
+    .bind(revokedAt, reason.slice(0, 256), serial)
+    .run();
+  if (res.meta.changes === 1) {
+    return { ok: true, revokedAt };
+  }
+  return { ok: false };
+}
+
+export async function findSshCertBySerial(
+  db: D1DatabaseLike,
+  serial: number,
+): Promise<SshCertAuditRow | null> {
+  return db
+    .prepare("SELECT * FROM ssh_cert_audit WHERE serial = ? LIMIT 1")
+    .bind(serial)
+    .first<SshCertAuditRow>();
+}
+
+export async function listSshCertAudits(
+  db: D1DatabaseLike,
+  opts: { userId?: string; activeOnly?: boolean; limit?: number } = {},
+): Promise<SshCertAuditRow[]> {
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (opts.userId) {
+    clauses.push("user_id = ?");
+    params.push(opts.userId);
+  }
+  if (opts.activeOnly) {
+    clauses.push("revoked_at IS NULL AND valid_before > ?");
+    params.push(Math.floor(Date.now() / 1000));
+  }
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
+  params.push(limit);
+  const res = await db
+    .prepare(`SELECT * FROM ssh_cert_audit ${where} ORDER BY serial DESC LIMIT ?`)
+    .bind(...params)
+    .all<SshCertAuditRow>();
+  return res.results;
+}
+
+export async function listRevokedSshSerials(db: D1DatabaseLike): Promise<number[]> {
+  const res = await db
+    .prepare("SELECT serial FROM ssh_cert_audit WHERE revoked_at IS NOT NULL ORDER BY serial ASC")
+    .all<{ serial: number }>();
+  return res.results.map((r) => Number(r.serial));
+}

@@ -1,0 +1,22 @@
+{
+  "name": "j7n-sso-idp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "cf build",
+    "deploy": "cf deploy --secrets-file .secrets/worker-secrets.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "admin": "node scripts/sso-admin.ts"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "^14.2.1",
+    "hono": "^4"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "cf": "^1.2.0",
+    "wrangler": "^4.176.0"
+  }
+}

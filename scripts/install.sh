@@ -1,0 +1,846 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# One-line installer / uninstaller for j7n-ssh-agent (beyond-home).
+# Installs the static Go binary from GitHub Releases (with SHA-256 verification),
+# configures the systemd unit, and optionally configures OpenSSH sshd User CA
+# trust without touching existing authorized_keys.
+
+DEFAULT_REPO="tianshome/beyond-home"
+DEFAULT_IDP_URL="https://auth.j7n.moe"
+DEFAULT_LISTEN=":2222"
+DEFAULT_UPSTREAM="127.0.0.1:22"
+DEFAULT_ALLOWED_USERS="root,ubuntu"
+DEFAULT_SERVICE_NAME="j7n-ssh-agent"
+DEFAULT_BIN_PATH="/usr/local/bin/j7n-ssh-agent"
+DEFAULT_ENV_DIR="/etc/j7n-ssh-agent"
+SSH_CA_PUBKEY_DEST="/etc/ssh/j7n_user_ca.pub"
+SSH_CA_PRINCIPALS_DIR="/etc/ssh/auth_principals"
+SSH_CA_DROPIN_PATH="/etc/ssh/sshd_config.d/45-j7n-ca.conf"
+AUTHORIZED_KEYS_PATH="/root/.ssh/authorized_keys"
+
+UNINSTALL="${SSH_AGENT_UNINSTALL:-0}"
+PURGE=0
+KEEP_CONFIG=0
+VERIFY=1
+SKIP_CHECKSUM=0
+BUILD_FROM_SOURCE=0
+NO_SSH_CA="${SSH_AGENT_NO_SSH_CA:-0}"
+
+ARG_TOKEN=""
+TOKEN_FILE="${SSH_AGENT_TOKEN_FILE:-}"
+IDP_URL="${SSH_AGENT_IDP_URL:-$DEFAULT_IDP_URL}"
+LISTEN_ADDR="${SSH_AGENT_LISTEN:-$DEFAULT_LISTEN}"
+UPSTREAM_ADDR="${SSH_AGENT_UPSTREAM:-$DEFAULT_UPSTREAM}"
+ROUTER_NAME="${SSH_AGENT_ROUTER_NAME:-}"
+ALLOWED_USERS="${SSH_AGENT_ALLOWED_USERS:-$DEFAULT_ALLOWED_USERS}"
+HOST_KEYS="${SSH_AGENT_HOST_KEYS:-}"
+VERSION="${SSH_AGENT_VERSION:-latest}"
+REPO="${SSH_AGENT_REPO:-$DEFAULT_REPO}"
+ARCH=""
+LOCAL_BINARY=""
+CA_PUBKEY_FILE=""
+SERVICE_NAME="${SSH_AGENT_SERVICE_NAME:-$DEFAULT_SERVICE_NAME}"
+BIN_PATH="${SSH_AGENT_BIN_PATH:-$DEFAULT_BIN_PATH}"
+ENV_DIR="${SSH_AGENT_ENV_DIR:-$DEFAULT_ENV_DIR}"
+
+log() {
+  printf '[j7n-ssh-agent] %s\n' "$*"
+}
+
+warn() {
+  printf '[j7n-ssh-agent] WARNING: %s\n' "$*" >&2
+}
+
+die() {
+  printf '[j7n-ssh-agent] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Install, upgrade, or uninstall j7n-ssh-agent (Zero-Trust SSH URL/QR gateway).
+
+Usage:
+  curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | sudo bash
+  curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | sudo bash -s -- [options]
+  curl -fsSL https://github.com/tianshome/beyond-home/releases/latest/download/install.sh | sudo bash -s -- [options]
+
+Uninstall:
+  curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | sudo bash -s -- --uninstall
+  curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | sudo bash -s -- --uninstall --purge
+
+Modes:
+  install                  Install or upgrade j7n-ssh-agent (default)
+  uninstall, --uninstall   Stop/remove service, binary, and token dir (env: SSH_AGENT_UNINSTALL=1)
+  --purge, --remove-ssh-ca With --uninstall, also remove sshd User CA drop-in, CA pubkey, and auth_principals
+  --keep-config            With --uninstall, preserve <env-dir>/agent.env
+
+Options:
+  --token <token>          SSH agent bearer token (env: SSH_AGENT_TOKEN)
+  --token-file <path>      Read SSH_AGENT_TOKEN from file (env: SSH_AGENT_TOKEN_FILE)
+  --idp-url <url>          IdP base URL (default: https://auth.j7n.moe; env: SSH_AGENT_IDP_URL)
+  --listen <addr>          Gateway TCP listen address (default: :2222; env: SSH_AGENT_LISTEN)
+  --upstream <addr>        Local OpenSSH sshd address (default: 127.0.0.1:22; env: SSH_AGENT_UPSTREAM)
+  --router-name <name>     Host label shown on approval page (default: hostname; alias: --name)
+  --allowed-users <csv>    Permitted login accounts (default: root,ubuntu; env: SSH_AGENT_ALLOWED_USERS)
+  --host-keys <csv>        Override SSH host private key paths (env: SSH_AGENT_HOST_KEYS)
+  --version <tag|latest>   Release tag to install (default: latest; env: SSH_AGENT_VERSION)
+  --repo <owner/repo>      GitHub repository (default: tianshome/beyond-home; env: SSH_AGENT_REPO)
+  --arch <arch>            Override architecture (amd64|arm64|armv7|riscv64)
+  --binary <path>          Install from a local binary instead of GitHub Releases
+  --build-from-source      Download source archive and build locally with Go
+  --skip-checksum          Skip SHA256SUMS verification (enabled by default)
+  --no-ssh-ca              Skip configuring OpenSSH sshd User CA trust (env: SSH_AGENT_NO_SSH_CA=1)
+  --ca-pubkey-file <path>  Read Ed25519 SSH User CA public key from local file
+  --service-name <name>    systemd unit name (default: j7n-ssh-agent; env: SSH_AGENT_SERVICE_NAME)
+  --bin-path <path>        Binary destination (default: /usr/local/bin/j7n-ssh-agent; env: SSH_AGENT_BIN_PATH)
+  --env-dir <dir>          Token env directory (default: /etc/j7n-ssh-agent; env: SSH_AGENT_ENV_DIR)
+  --no-verify              Skip post-install systemd and SSH banner checks
+  -h, --help               Show this help
+EOF
+}
+
+require_arg() {
+  if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+    die "Option $1 requires a non-empty value"
+  fi
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    install)
+      UNINSTALL=0
+      shift
+      ;;
+    uninstall|--uninstall)
+      UNINSTALL=1
+      shift
+      ;;
+    --purge|--remove-ssh-ca)
+      PURGE=1
+      shift
+      ;;
+    --keep-config)
+      KEEP_CONFIG=1
+      shift
+      ;;
+    --token)
+      require_arg "$@"
+      ARG_TOKEN="$2"
+      shift 2
+      ;;
+    --token-file)
+      require_arg "$@"
+      TOKEN_FILE="$2"
+      shift 2
+      ;;
+    --idp-url)
+      require_arg "$@"
+      IDP_URL="$2"
+      shift 2
+      ;;
+    --listen)
+      require_arg "$@"
+      LISTEN_ADDR="$2"
+      shift 2
+      ;;
+    --upstream)
+      require_arg "$@"
+      UPSTREAM_ADDR="$2"
+      shift 2
+      ;;
+    --router-name|--name)
+      require_arg "$@"
+      ROUTER_NAME="$2"
+      shift 2
+      ;;
+    --allowed-users)
+      require_arg "$@"
+      ALLOWED_USERS="$2"
+      shift 2
+      ;;
+    --host-keys)
+      require_arg "$@"
+      HOST_KEYS="$2"
+      shift 2
+      ;;
+    --version)
+      require_arg "$@"
+      VERSION="$2"
+      shift 2
+      ;;
+    --repo)
+      require_arg "$@"
+      REPO="$2"
+      shift 2
+      ;;
+    --arch)
+      require_arg "$@"
+      ARCH="$2"
+      shift 2
+      ;;
+    --binary)
+      require_arg "$@"
+      LOCAL_BINARY="$2"
+      shift 2
+      ;;
+    --build-from-source)
+      BUILD_FROM_SOURCE=1
+      shift
+      ;;
+    --skip-checksum)
+      SKIP_CHECKSUM=1
+      shift
+      ;;
+    --no-ssh-ca)
+      NO_SSH_CA=1
+      shift
+      ;;
+    --ca-pubkey-file)
+      require_arg "$@"
+      CA_PUBKEY_FILE="$2"
+      shift 2
+      ;;
+    --service-name)
+      require_arg "$@"
+      SERVICE_NAME="$2"
+      shift 2
+      ;;
+    --bin-path)
+      require_arg "$@"
+      BIN_PATH="$2"
+      shift 2
+      ;;
+    --env-dir)
+      require_arg "$@"
+      ENV_DIR="$2"
+      shift 2
+      ;;
+    --no-verify)
+      VERIFY=0
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "Unknown option: $1 (use --help for usage)"
+      ;;
+  esac
+done
+
+SERVICE_NAME="${SERVICE_NAME%.service}"
+ENV_FILE="${ENV_DIR}/agent.env"
+UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+
+# Normalize IDP_URL (strip trailing slashes)
+IDP_URL="$(printf '%s' "$IDP_URL" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+while [[ "$IDP_URL" == */ ]]; do
+  IDP_URL="${IDP_URL%/}"
+done
+
+# Normalize VERSION tag
+if [ "$VERSION" != "latest" ] && [[ "$VERSION" != v* ]]; then
+  VERSION="v${VERSION}"
+fi
+
+# Resolve privilege escalation helper
+if [ "$(id -u)" -eq 0 ]; then
+  SUDO=""
+else
+  command -v sudo >/dev/null 2>&1 || die "Root privileges or sudo are required."
+  SUDO="sudo"
+fi
+
+# Guard against empty/unsafe paths
+[ -n "$SERVICE_NAME" ] || die "--service-name must not be empty"
+[ -n "$BIN_PATH" ] || die "--bin-path must not be empty"
+[ -n "$ENV_DIR" ] && [ "$ENV_DIR" != "/" ] || die "--env-dir must be a non-root directory path"
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+trim_token() {
+  printf '%s' "$1" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//'
+}
+
+compute_sha256() {
+  local target="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$target" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$target" | awk '{print tolower($1)}'
+  else
+    die "Neither sha256sum nor shasum is installed."
+  fi
+}
+
+compute_sha256_sudo() {
+  local target="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    $SUDO sha256sum "$target" | awk '{print tolower($1)}'
+  elif command -v shasum >/dev/null 2>&1; then
+    $SUDO shasum -a 256 "$target" | awk '{print tolower($1)}'
+  else
+    die "Neither sha256sum nor shasum is installed."
+  fi
+}
+
+download_file() {
+  local url="$1"
+  local dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url" -o "$dest" || die "Failed to download ${url}"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$dest" "$url" || die "Failed to download ${url}"
+  else
+    die "Either curl or wget is required to download files."
+  fi
+}
+
+find_sshd_bin() {
+  if [ -x /usr/sbin/sshd ]; then
+    printf '%s' "/usr/sbin/sshd"
+  elif command -v sshd >/dev/null 2>&1; then
+    command -v sshd
+  else
+    printf ''
+  fi
+}
+
+reload_sshd() {
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 0
+  fi
+  if $SUDO systemctl is-active --quiet ssh.service 2>/dev/null; then
+    $SUDO systemctl reload ssh.service
+    log "Reloaded ssh.service"
+  elif $SUDO systemctl is-active --quiet sshd.service 2>/dev/null; then
+    $SUDO systemctl reload sshd.service
+    log "Reloaded sshd.service"
+  fi
+}
+
+PRE_AK_EXISTS=0
+PRE_AK_SHA=""
+record_authorized_keys_pre() {
+  if $SUDO test -f "$AUTHORIZED_KEYS_PATH"; then
+    PRE_AK_EXISTS=1
+    PRE_AK_SHA="$(compute_sha256_sudo "$AUTHORIZED_KEYS_PATH")"
+  fi
+}
+
+assert_authorized_keys_unchanged() {
+  if [ "$PRE_AK_EXISTS" -eq 1 ]; then
+    $SUDO test -f "$AUTHORIZED_KEYS_PATH" || die "${AUTHORIZED_KEYS_PATH} disappeared unexpectedly!"
+    local post_sha
+    post_sha="$(compute_sha256_sudo "$AUTHORIZED_KEYS_PATH")"
+    if [ "$post_sha" != "$PRE_AK_SHA" ]; then
+      die "${AUTHORIZED_KEYS_PATH} checksum changed unexpectedly!"
+    fi
+  fi
+}
+
+detect_arch() {
+  if [ -n "$ARCH" ]; then
+    case "$ARCH" in
+      amd64|arm64|armv7|riscv64)
+        printf '%s' "$ARCH"
+        return 0
+        ;;
+      *)
+        die "Unsupported --arch '${ARCH}' (expected: amd64, arm64, armv7, riscv64)"
+        ;;
+    esac
+  fi
+
+  local machine
+  machine="$(uname -m)"
+  case "$machine" in
+    x86_64|amd64)
+      printf 'amd64'
+      ;;
+    aarch64|arm64)
+      printf 'arm64'
+      ;;
+    armv7*|armhf)
+      printf 'armv7'
+      ;;
+    riscv64)
+      printf 'riscv64'
+      ;;
+    *)
+      die "Unsupported CPU architecture '${machine}'. Specify --arch (amd64|arm64|armv7|riscv64)."
+      ;;
+  esac
+}
+
+do_uninstall() {
+  log "Uninstalling ${SERVICE_NAME}..."
+  record_authorized_keys_pre
+
+  if command -v systemctl >/dev/null 2>&1; then
+    if $SUDO systemctl list-unit-files "${SERVICE_NAME}.service" >/dev/null 2>&1; then
+      $SUDO systemctl disable --now "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
+    fi
+    $SUDO systemctl stop "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
+  fi
+
+  if $SUDO test -f "$UNIT_PATH"; then
+    $SUDO rm -f "$UNIT_PATH"
+    log "Removed ${UNIT_PATH}"
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    $SUDO systemctl daemon-reload >/dev/null 2>&1 || true
+    $SUDO systemctl reset-failed "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
+  fi
+
+  if $SUDO test -f "$BIN_PATH"; then
+    $SUDO rm -f "$BIN_PATH"
+    log "Removed ${BIN_PATH}"
+  fi
+
+  if [ "$KEEP_CONFIG" -eq 1 ]; then
+    log "Preserved ${ENV_DIR} (--keep-config)"
+  elif $SUDO test -d "$ENV_DIR"; then
+    $SUDO rm -rf "$ENV_DIR"
+    log "Removed ${ENV_DIR}"
+  fi
+
+  if [ "$PURGE" -eq 1 ]; then
+    local sshd_bin
+    sshd_bin="$(find_sshd_bin)"
+    local had_dropin=0 had_ca=0 had_principals=0
+    local backup_dir="$TMP_DIR/ssh-backup"
+    mkdir -p "$backup_dir"
+
+    if $SUDO test -f "$SSH_CA_DROPIN_PATH"; then
+      had_dropin=1
+      $SUDO cp -a "$SSH_CA_DROPIN_PATH" "$backup_dir/45-j7n-ca.conf"
+    fi
+    if $SUDO test -f "$SSH_CA_PUBKEY_DEST"; then
+      had_ca=1
+      $SUDO cp -a "$SSH_CA_PUBKEY_DEST" "$backup_dir/j7n_user_ca.pub"
+    fi
+    if $SUDO test -d "$SSH_CA_PRINCIPALS_DIR"; then
+      had_principals=1
+      $SUDO cp -a "$SSH_CA_PRINCIPALS_DIR" "$backup_dir/auth_principals"
+    fi
+
+    if [ "$had_dropin" -eq 1 ] || [ "$had_ca" -eq 1 ] || [ "$had_principals" -eq 1 ]; then
+      $SUDO rm -f "$SSH_CA_DROPIN_PATH" "$SSH_CA_PUBKEY_DEST"
+      $SUDO rm -rf "$SSH_CA_PRINCIPALS_DIR"
+
+      if [ -n "$sshd_bin" ]; then
+        if ! $SUDO "$sshd_bin" -t >/dev/null 2>&1; then
+          warn "sshd -t failed after removing SSH CA files; restoring backup."
+          if [ "$had_dropin" -eq 1 ]; then
+            $SUDO cp -a "$backup_dir/45-j7n-ca.conf" "$SSH_CA_DROPIN_PATH"
+          fi
+          if [ "$had_ca" -eq 1 ]; then
+            $SUDO cp -a "$backup_dir/j7n_user_ca.pub" "$SSH_CA_PUBKEY_DEST"
+          fi
+          if [ "$had_principals" -eq 1 ]; then
+            $SUDO rm -rf "$SSH_CA_PRINCIPALS_DIR"
+            $SUDO cp -a "$backup_dir/auth_principals" "$SSH_CA_PRINCIPALS_DIR"
+          fi
+          die "Restored sshd CA configuration because sshd -t failed during purge."
+        fi
+        reload_sshd
+      fi
+      log "Purged OpenSSH User CA configuration (${SSH_CA_DROPIN_PATH}, ${SSH_CA_PUBKEY_DEST}, ${SSH_CA_PRINCIPALS_DIR})"
+    else
+      log "No OpenSSH User CA files found to purge."
+    fi
+  elif $SUDO test -f "$SSH_CA_DROPIN_PATH"; then
+    log "Note: port-22 sshd User CA config (${SSH_CA_DROPIN_PATH}) was preserved. Re-run with --purge to remove it too."
+  fi
+
+  assert_authorized_keys_unchanged
+  log "Uninstall complete."
+}
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  do_uninstall
+  exit 0
+fi
+
+# --- Install / Upgrade Mode ---
+[ "$(uname -s)" = "Linux" ] || die "This installer supports Linux hosts with systemd."
+command -v systemctl >/dev/null 2>&1 || die "systemctl is required to manage the ${SERVICE_NAME} service."
+
+case "$IDP_URL" in
+  http://*|https://*) ;;
+  *)
+    die "--idp-url must start with http:// or https:// (got '${IDP_URL}')"
+    ;;
+esac
+
+if [ -z "$ROUTER_NAME" ]; then
+  ROUTER_NAME="$(hostname -s 2>/dev/null || hostname)"
+fi
+ROUTER_NAME="$(trim_token "$ROUTER_NAME")"
+[ -n "$ROUTER_NAME" ] || die "Could not determine hostname; pass --router-name."
+
+# Resolve SSH_AGENT_TOKEN without exposing it in argv/ps output
+resolve_token() {
+  local tok=""
+  if [ -n "$ARG_TOKEN" ]; then
+    tok="$ARG_TOKEN"
+  elif [ -n "${SSH_AGENT_TOKEN:-}" ]; then
+    tok="$SSH_AGENT_TOKEN"
+  elif [ -n "$TOKEN_FILE" ]; then
+    $SUDO test -f "$TOKEN_FILE" || die "--token-file not found: ${TOKEN_FILE}"
+    tok="$($SUDO cat "$TOKEN_FILE")"
+  elif $SUDO test -f "$ENV_FILE"; then
+    local line
+    line="$($SUDO grep -E '^[[:space:]]*SSH_AGENT_TOKEN=' "$ENV_FILE" | tail -n 1 || true)"
+    if [ -n "$line" ]; then
+      tok="${line#*=}"
+    fi
+  fi
+
+  tok="$(trim_token "$tok")"
+  if [ -z "$tok" ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    printf 'Enter SSH_AGENT_TOKEN: ' > /dev/tty
+    IFS= read -rs tok < /dev/tty || true
+    printf '\n' > /dev/tty
+    tok="$(trim_token "$tok")"
+  fi
+
+  if [ -z "$tok" ]; then
+    die "SSH_AGENT_TOKEN is required. Pass --token <TOKEN>, set SSH_AGENT_TOKEN=<TOKEN>, or pass --token-file <PATH>."
+  fi
+  printf '%s' "$tok"
+}
+
+setup_ssh_ca() {
+  local sshd_bin
+  sshd_bin="$(find_sshd_bin)"
+  if [ -z "$sshd_bin" ]; then
+    die "sshd binary not found. Install OpenSSH server or re-run with --no-ssh-ca."
+  fi
+
+  local ca_tmp="$TMP_DIR/ca.pub"
+  if [ -n "$CA_PUBKEY_FILE" ]; then
+    [ -f "$CA_PUBKEY_FILE" ] || die "--ca-pubkey-file not found: ${CA_PUBKEY_FILE}"
+    cp "$CA_PUBKEY_FILE" "$ca_tmp"
+  else
+    log "Fetching SSH User CA public key from ${IDP_URL}/api/ssh/ca.pub..."
+    download_file "${IDP_URL}/api/ssh/ca.pub" "$ca_tmp"
+  fi
+
+  local ca_line
+  ca_line="$(grep -m 1 -E '^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5' "$ca_tmp" || true)"
+  if [ -z "$ca_line" ]; then
+    die "Invalid or missing ssh-ed25519 CA public key (expected line starting with 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5')."
+  fi
+  printf '%s\n' "$ca_line" > "$ca_tmp"
+
+  $SUDO test -f /etc/ssh/sshd_config || die "/etc/ssh/sshd_config not found; re-run with --no-ssh-ca."
+
+  if ! $SUDO grep -iEq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' /etc/ssh/sshd_config; then
+    die "/etc/ssh/sshd_config does not contain 'Include /etc/ssh/sshd_config.d/*.conf'. Configure it manually or re-run with --no-ssh-ca."
+  fi
+
+  if $SUDO grep -iEn '^[[:space:]]*(TrustedUserCAKeys|AuthorizedPrincipalsFile)[[:space:]]' /etc/ssh/sshd_config >/dev/null 2>&1; then
+    die "/etc/ssh/sshd_config already defines TrustedUserCAKeys or AuthorizedPrincipalsFile. Resolve manually or re-run with --no-ssh-ca."
+  fi
+
+  local other_conf
+  while IFS= read -r other_conf; do
+    [ -n "$other_conf" ] || continue
+    [ "$other_conf" = "$SSH_CA_DROPIN_PATH" ] && continue
+    if $SUDO grep -iEn '^[[:space:]]*(TrustedUserCAKeys|AuthorizedPrincipalsFile)[[:space:]]' "$other_conf" >/dev/null 2>&1; then
+      die "Conflicting TrustedUserCAKeys or AuthorizedPrincipalsFile in ${other_conf}. Resolve manually or re-run with --no-ssh-ca."
+    fi
+  done < <($SUDO find /etc/ssh/sshd_config.d -maxdepth 1 -type f -name '*.conf' 2>/dev/null || true)
+
+  $SUDO install -m 0644 -o root -g root "$ca_tmp" "$SSH_CA_PUBKEY_DEST"
+  $SUDO install -d -m 0755 -o root -g root "$SSH_CA_PRINCIPALS_DIR"
+
+  local IFS_SAVED="$IFS"
+  IFS=','
+  for raw_user in $ALLOWED_USERS; do
+    local u
+    u="$(trim_token "$raw_user")"
+    [ -n "$u" ] || continue
+    if ! printf '%s' "$u" | grep -Eq '^[a-zA-Z0-9._-]+$'; then
+      IFS="$IFS_SAVED"
+      die "Invalid username in --allowed-users: '${u}'"
+    fi
+
+    local pfile="${SSH_CA_PRINCIPALS_DIR}/${u}"
+    if ! $SUDO test -f "$pfile"; then
+      $SUDO install -m 0644 -o root -g root /dev/null "$pfile"
+    fi
+
+    local req_principals=()
+    if [ "$u" = "root" ]; then
+      req_principals=("j7n-ssh-root")
+    elif [ "$u" = "ubuntu" ]; then
+      req_principals=("ubuntu" "j7n-ssh-admins")
+    else
+      req_principals=("$u" "j7n-ssh-admins")
+    fi
+
+    local p
+    for p in "${req_principals[@]}"; do
+      if ! $SUDO grep -Fqx "$p" "$pfile" 2>/dev/null; then
+        printf '%s\n' "$p" | $SUDO tee -a "$pfile" >/dev/null
+      fi
+    done
+    $SUDO chown root:root "$pfile"
+    $SUDO chmod 0644 "$pfile"
+  done
+  IFS="$IFS_SAVED"
+
+  local had_prev_dropin=0
+  if $SUDO test -f "$SSH_CA_DROPIN_PATH"; then
+    had_prev_dropin=1
+    $SUDO cp -a "$SSH_CA_DROPIN_PATH" "$TMP_DIR/45-j7n-ca.conf.prev"
+  fi
+
+  $SUDO install -d -m 0755 -o root -g root /etc/ssh/sshd_config.d
+  cat <<'EOF' > "$TMP_DIR/45-j7n-ca.conf"
+# Managed by beyond-home scripts/install.sh — preserves existing authorized_keys.
+# Do NOT set PubkeyAcceptedKeyTypes / PubkeyAcceptedAlgorithms here so legacy
+# authorized_keys continue to work.
+PubkeyAuthentication yes
+TrustedUserCAKeys /etc/ssh/j7n_user_ca.pub
+AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u
+EOF
+  $SUDO install -m 0644 -o root -g root "$TMP_DIR/45-j7n-ca.conf" "$SSH_CA_DROPIN_PATH"
+
+  if ! $SUDO "$sshd_bin" -t >/dev/null 2>&1; then
+    if [ "$had_prev_dropin" -eq 1 ]; then
+      $SUDO cp -a "$TMP_DIR/45-j7n-ca.conf.prev" "$SSH_CA_DROPIN_PATH"
+    else
+      $SUDO rm -f "$SSH_CA_DROPIN_PATH"
+    fi
+    die "sshd -t failed after writing ${SSH_CA_DROPIN_PATH}; rolled back without reloading sshd."
+  fi
+
+  reload_sshd
+  log "Configured OpenSSH User CA trust (${SSH_CA_DROPIN_PATH})."
+}
+
+acquire_binary() {
+  local target_arch="$1"
+  local out_bin="$TMP_DIR/j7n-ssh-agent"
+
+  if [ -n "$LOCAL_BINARY" ]; then
+    [ -f "$LOCAL_BINARY" ] || die "--binary not found: ${LOCAL_BINARY}"
+    cp "$LOCAL_BINARY" "$out_bin"
+    chmod 0755 "$out_bin"
+    log "Using local binary: ${LOCAL_BINARY}"
+    return 0
+  fi
+
+  if [ "$BUILD_FROM_SOURCE" -eq 1 ]; then
+    command -v go >/dev/null 2>&1 || die "Go toolchain is required for --build-from-source."
+    command -v tar >/dev/null 2>&1 || die "tar is required for --build-from-source."
+
+    local archive_url build_ver
+    if [ "$VERSION" = "latest" ]; then
+      archive_url="https://github.com/${REPO}/archive/refs/heads/main.tar.gz"
+      build_ver="main"
+    else
+      archive_url="https://github.com/${REPO}/archive/refs/tags/${VERSION}.tar.gz"
+      build_ver="$VERSION"
+    fi
+
+    log "Downloading source archive ${archive_url}..."
+    download_file "$archive_url" "$TMP_DIR/src.tar.gz"
+    mkdir -p "$TMP_DIR/src"
+    tar -xzf "$TMP_DIR/src.tar.gz" -C "$TMP_DIR/src" --strip-components=1
+
+    local agent_dir="$TMP_DIR/src/agent"
+    [ -d "$agent_dir" ] || die "Source archive does not contain agent/ directory."
+
+    log "Building j7n-ssh-agent (${build_ver}) for linux/${target_arch}..."
+    local goarch="$target_arch"
+    local goarm=""
+    if [ "$target_arch" = "armv7" ]; then
+      goarch="arm"
+      goarm="7"
+    fi
+    (
+      cd "$agent_dir"
+      if [ -n "$goarm" ]; then
+        CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" GOARM="$goarm" \
+          go build -trimpath -ldflags="-s -w -X main.version=${build_ver}" -o "$out_bin" ./cmd/j7n-ssh-agent
+      else
+        CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" \
+          go build -trimpath -ldflags="-s -w -X main.version=${build_ver}" -o "$out_bin" ./cmd/j7n-ssh-agent
+      fi
+    )
+    chmod 0755 "$out_bin"
+    return 0
+  fi
+
+  local asset_name="j7n-ssh-agent-linux-${target_arch}"
+  local base_url
+  if [ "$VERSION" = "latest" ]; then
+    base_url="https://github.com/${REPO}/releases/latest/download"
+  else
+    base_url="https://github.com/${REPO}/releases/download/${VERSION}"
+  fi
+
+  log "Downloading ${base_url}/${asset_name}..."
+  download_file "${base_url}/${asset_name}" "$out_bin"
+
+  if [ "$SKIP_CHECKSUM" -eq 0 ]; then
+    local sums_file="$TMP_DIR/SHA256SUMS"
+    log "Verifying SHA-256 checksum from ${base_url}/SHA256SUMS..."
+    download_file "${base_url}/SHA256SUMS" "$sums_file"
+
+    local expected actual
+    expected="$(awk -v f="$asset_name" '$2 == f || $2 == "*"f {print tolower($1)}' "$sums_file" | head -n 1)"
+    if ! printf '%s' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
+      die "Missing or invalid SHA-256 entry for ${asset_name} in SHA256SUMS."
+    fi
+    actual="$(compute_sha256 "$out_bin")"
+    if [ "$actual" != "$expected" ]; then
+      die "SHA-256 mismatch for ${asset_name}: expected ${expected}, got ${actual}."
+    fi
+    log "SHA-256 verified (${actual})."
+  else
+    warn "Skipping SHA-256 checksum verification (--skip-checksum)."
+  fi
+
+  chmod 0755 "$out_bin"
+}
+
+write_token_env() {
+  local token="$1"
+  $SUDO install -d -m 0700 -o root -g root "$ENV_DIR"
+  $SUDO install -m 0600 -o root -g root /dev/null "${ENV_FILE}.tmp.$$"
+  printf 'SSH_AGENT_TOKEN=%s\n' "$token" | $SUDO tee "${ENV_FILE}.tmp.$$" >/dev/null
+  $SUDO chmod 0600 "${ENV_FILE}.tmp.$$"
+  $SUDO chown root:root "${ENV_FILE}.tmp.$$"
+  $SUDO mv -f "${ENV_FILE}.tmp.$$" "$ENV_FILE"
+  log "Wrote ${ENV_FILE} (mode 0600, root:root)."
+}
+
+write_systemd_unit() {
+  local unit_tmp="$TMP_DIR/${SERVICE_NAME}.service"
+  local allowed_line="  -allowed-users ${ALLOWED_USERS}"
+  if [ -n "$HOST_KEYS" ]; then
+    allowed_line="${allowed_line} \\"
+  fi
+  {
+    cat <<EOF
+[Unit]
+Description=j7n Zero-Trust SSH URL Gateway (${ROUTER_NAME})
+After=network-online.target ssh.service sshd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=${ENV_FILE}
+ExecStart=${BIN_PATH} \\
+  -listen ${LISTEN_ADDR} \\
+  -upstream ${UPSTREAM_ADDR} \\
+  -idp-url ${IDP_URL} \\
+  -router-name ${ROUTER_NAME} \\
+${allowed_line}
+EOF
+    if [ -n "$HOST_KEYS" ]; then
+      printf '  -host-keys %s\n' "$HOST_KEYS"
+    fi
+    cat <<'EOF'
+KillMode=process
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  } > "$unit_tmp"
+
+  $SUDO install -m 0644 -o root -g root "$unit_tmp" "$UNIT_PATH"
+  log "Installed systemd unit ${UNIT_PATH}."
+}
+
+parse_probe_endpoint() {
+  local addr="$1"
+  local host="" port=""
+  if [[ "$addr" =~ ^:([0-9]+)$ ]]; then
+    host="127.0.0.1"
+    port="${BASH_REMATCH[1]}"
+  elif [[ "$addr" =~ ^0\.0\.0\.0:([0-9]+)$ ]]; then
+    host="127.0.0.1"
+    port="${BASH_REMATCH[1]}"
+  elif [[ "$addr" =~ ^\[::\]:([0-9]+)$ ]]; then
+    host="127.0.0.1"
+    port="${BASH_REMATCH[1]}"
+  elif [[ "$addr" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]}"
+  elif [[ "$addr" =~ ^([^:]+):([0-9]+)$ ]]; then
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]}"
+  else
+    die "Unable to parse host:port from --listen '${addr}'."
+  fi
+  printf '%s %s' "$host" "$port"
+}
+
+verify_service() {
+  $SUDO systemctl is-active --quiet "${SERVICE_NAME}.service" || die "${SERVICE_NAME}.service is not active."
+
+  local endpoint probe_host probe_port
+  endpoint="$(parse_probe_endpoint "$LISTEN_ADDR")"
+  read -r probe_host probe_port <<< "$endpoint"
+
+  local banner="" attempt=1
+  while [ "$attempt" -le 10 ]; do
+    banner="$(bash -c "exec 3<>/dev/tcp/${probe_host}/${probe_port} && IFS= read -r -t 3 line <&3 && printf '%s' \"\${line//\$'\r'/}\"" 2>/dev/null || true)"
+    if [[ "$banner" == SSH-2.0-* ]]; then
+      log "Verified ${SERVICE_NAME}.service is active and serving '${banner}' on ${probe_host}:${probe_port}."
+      return 0
+    fi
+    sleep 0.3
+    attempt=$((attempt + 1))
+  done
+
+  die "Service ${SERVICE_NAME}.service is active, but did not return an SSH-2.0- banner on ${probe_host}:${probe_port} (last='${banner:-<empty>}')."
+}
+
+record_authorized_keys_pre
+RESOLVED_ARCH="$(detect_arch)"
+RESOLVED_TOKEN="$(resolve_token)"
+
+if [ "$NO_SSH_CA" -eq 0 ]; then
+  setup_ssh_ca
+else
+  log "Skipping OpenSSH sshd User CA configuration (--no-ssh-ca)."
+fi
+
+acquire_binary "$RESOLVED_ARCH"
+write_token_env "$RESOLVED_TOKEN"
+
+$SUDO install -d -m 0755 -o root -g root "$(dirname "$BIN_PATH")"
+$SUDO install -m 0755 -o root -g root "$TMP_DIR/j7n-ssh-agent" "${BIN_PATH}.tmp.$$"
+$SUDO mv -f "${BIN_PATH}.tmp.$$" "$BIN_PATH"
+log "Installed binary to ${BIN_PATH} (linux/${RESOLVED_ARCH})."
+
+write_systemd_unit
+
+$SUDO systemctl daemon-reload
+$SUDO systemctl enable "${SERVICE_NAME}.service" >/dev/null
+$SUDO systemctl restart "${SERVICE_NAME}.service"
+
+if [ "$VERIFY" -eq 1 ]; then
+  verify_service
+fi
+
+assert_authorized_keys_unchanged
+log "Installation complete."
+log "  Status:    systemctl status ${SERVICE_NAME}"
+log "  Logs:      journalctl -u ${SERVICE_NAME} -f"
+log "  Uninstall: curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | sudo bash -s -- --uninstall"

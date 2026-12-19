@@ -1,0 +1,196 @@
+// Reference implementation snippet (NOT imported by src/ yet — .example suffix
+// keeps it out of `tsc` and `cf build`).
+//
+// Constructs and signs an OpenSSH `ssh-ed25519-cert-v01@openssh.com` User
+// Certificate per OpenSSH `PROTOCOL.certkeys` (v1.19) using ONLY standard
+// Cloudflare Workers Web Crypto (`compatibilityDate: "2026-12-19"`).
+//
+// Recommended Worker compat flag (default as of 2027-01-12):
+//   "webcrypto_ed25519_spec_verify"
+// so any Ed25519 verify() rejects small-order points & bad lengths with false.
+
+const encoder = new TextEncoder();
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+function uint32BE(n: number): Uint8Array {
+  const b = new Uint8Array(4);
+  new DataView(b.buffer).setUint32(0, n >>> 0, false);
+  return b;
+}
+
+function uint64BE(n: bigint): Uint8Array {
+  if (n < 0n || n > 0xffffffffffffffffn) {
+    throw new RangeError("uint64 out of range");
+  }
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, n, false);
+  return b;
+}
+
+function sshString(data: Uint8Array | string): Uint8Array {
+  const bytes = typeof data === "string" ? encoder.encode(data) : data;
+  return concatBytes([uint32BE(bytes.length), bytes]);
+}
+
+function sshNameValueMap(entries: Record<string, string | Uint8Array>): Uint8Array {
+  // PROTOCOL.certkeys requires critical options & extensions to be sorted
+  // lexically by UTF-8/byte order of the option name!
+  const keys = Object.keys(entries).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const packed = concatBytes(
+    keys.flatMap((k) => [sshString(k), sshString(entries[k])])
+  );
+  return sshString(packed);
+}
+
+function base64Encode(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function base64Decode(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** Extracts the raw 32-byte Ed25519 public key from an OpenSSH pubkey line. */
+export function parseOpenSshEd25519Pubkey(line: string): Uint8Array {
+  const parts = line.trim().split(/\s+/);
+  if (parts.length < 2 || parts[0] !== "ssh-ed25519") {
+    throw new Error("Expected an ssh-ed25519 public key");
+  }
+  const blob = base64Decode(parts[1]);
+  const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+  if (blob.length < 8) throw new Error("Truncated SSH public key blob");
+
+  const typeLen = view.getUint32(0, false);
+  const typeEnd = 4 + typeLen;
+  if (typeEnd + 4 > blob.length) throw new Error("Malformed SSH key type");
+  const typeStr = new TextDecoder().decode(blob.subarray(4, typeEnd));
+  if (typeStr !== "ssh-ed25519") throw new Error(`Unsupported inner key type: ${typeStr}`);
+
+  const pkLen = view.getUint32(typeEnd, false);
+  if (pkLen !== 32 || typeEnd + 4 + pkLen !== blob.length) {
+    throw new Error("Invalid Ed25519 public key length (must be 32 bytes)");
+  }
+  return blob.slice(typeEnd + 4, typeEnd + 4 + 32);
+}
+
+/** Import CA private key (PKCS#8 base64 from Workers Secret) & raw 32-byte pubkey. */
+export async function importEd25519CaKeys(
+  pkcs8Base64: string,
+  publicKeyRawBase64: string
+): Promise<{ privateKey: CryptoKey; caPubkeyRaw: Uint8Array }> {
+  const privateKey = await crypto.subtle.importKey(
+    "pkcs8",
+    base64Decode(pkcs8Base64),
+    { name: "Ed25519" },
+    false, // non-extractable at runtime
+    ["sign"]
+  );
+  const caPubkeyRaw = base64Decode(publicKeyRawBase64);
+  if (caPubkeyRaw.length !== 32) {
+    throw new Error("CA Ed25519 public key must be 32 raw bytes");
+  }
+  return { privateKey, caPubkeyRaw };
+}
+
+export interface SignUserCertOptions {
+  userPubkeyRaw: Uint8Array; // 32 bytes
+  caPrivateKey: CryptoKey; // Web Crypto Ed25519 private key
+  caPubkeyRaw: Uint8Array; // 32 bytes
+  serial: bigint; // Monotonic/unique ID stored in D1 audit_logs
+  keyId: string; // e.g. "email=admin@j7n.moe,amr=passkey,req=..."
+  principals: string[]; // MUST be non-empty! Empty == wildcard ANY user!
+  ttlSeconds?: number; // Default 3600 (1h); clamp <= 43200
+  clockSkewSeconds?: number; // Default 60
+  sourceAddressCidr?: string; // Optional critical option `source-address`
+  allowAgentForwarding?: boolean; // Default false (least privilege)
+  allowPortForwarding?: boolean; // Default false unless requested/authorized
+  allowX11Forwarding?: boolean; // Default false
+  comment?: string;
+}
+
+export async function signOpenSshEd25519UserCert(
+  opts: SignUserCertOptions
+): Promise<string> {
+  if (opts.userPubkeyRaw.length !== 32) {
+    throw new Error("userPubkeyRaw must be 32 bytes");
+  }
+  if (!opts.principals.length) {
+    // CRITICAL: In PROTOCOL.certkeys, zero-length valid_principals grants
+    // access as ANY local user including root! Always refuse empty lists.
+    throw new Error("Refusing to sign certificate with empty principals list");
+  }
+
+  const now = BigInt(Math.floor(Date.now() / 1000));
+  const skew = BigInt(opts.clockSkewSeconds ?? 60);
+  const ttl = BigInt(Math.min(Math.max(opts.ttlSeconds ?? 3600, 60), 43200));
+
+  const nonce = new Uint8Array(32);
+  crypto.getRandomValues(nonce);
+
+  const packedPrincipals = sshString(
+    concatBytes(opts.principals.map((p) => sshString(p)))
+  );
+
+  const criticalOptions: Record<string, string | Uint8Array> = {};
+  if (opts.sourceAddressCidr) {
+    criticalOptions["source-address"] = sshString(opts.sourceAddressCidr);
+  }
+
+  const extensions: Record<string, string | Uint8Array> = {
+    "permit-pty": new Uint8Array(0),
+    "permit-user-rc": new Uint8Array(0),
+  };
+  if (opts.allowX11Forwarding) extensions["permit-X11-forwarding"] = new Uint8Array(0);
+  if (opts.allowAgentForwarding) extensions["permit-agent-forwarding"] = new Uint8Array(0);
+  if (opts.allowPortForwarding) extensions["permit-port-forwarding"] = new Uint8Array(0);
+
+  const signatureKeyBlob = concatBytes([
+    sshString("ssh-ed25519"),
+    sshString(opts.caPubkeyRaw),
+  ]);
+
+  // Exact PROTOCOL.certkeys field order for ssh-ed25519-cert-v01@openssh.com:
+  const tbs = concatBytes([
+    sshString("ssh-ed25519-cert-v01@openssh.com"), // string cert type
+    sshString(nonce),                              // string nonce (32B random)
+    sshString(opts.userPubkeyRaw),                 // string pk (32B Ed25519)
+    uint64BE(opts.serial),                         // uint64 serial
+    uint32BE(1),                                   // uint32 type (1 = USER)
+    sshString(opts.keyId),                         // string key id
+    packedPrincipals,                              // string valid principals
+    uint64BE(now - skew),                          // uint64 valid after
+    uint64BE(now + ttl),                           // uint64 valid before
+    sshNameValueMap(criticalOptions),              // string critical options
+    sshNameValueMap(extensions),                   // string extensions
+    sshString(new Uint8Array(0)),                  // string reserved (empty)
+    sshString(signatureKeyBlob),                   // string signature key
+  ]);
+
+  const rawSig = new Uint8Array(
+    await crypto.subtle.sign({ name: "Ed25519" }, opts.caPrivateKey, tbs)
+  );
+  if (rawSig.length !== 64) {
+    throw new Error(`Unexpected Ed25519 signature length: ${rawSig.length}`);
+  }
+
+  const wireSig = concatBytes([sshString("ssh-ed25519"), sshString(rawSig)]);
+  const fullCert = concatBytes([tbs, sshString(wireSig)]);
+  const comment = opts.comment ?? opts.keyId;
+  return `ssh-ed25519-cert-v01@openssh.com ${base64Encode(fullCert)} ${comment}\n`;
+}

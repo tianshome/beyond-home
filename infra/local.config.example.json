@@ -1,0 +1,35 @@
+{
+  "knownIds": {
+    "accountId": "<YOUR_CLOUDFLARE_ACCOUNT_ID>",
+    "authDomain": "<YOUR_TEAM>.cloudflareaccess.com",
+    "redirectUri": "https://<YOUR_TEAM>.cloudflareaccess.com/cdn-cgi/access/callback",
+    "zones": {
+      "j7n.moe": "<YOUR_IDP_ZONE_ID>",
+      "j7n.me": "<YOUR_APPS_ZONE_ID>"
+    },
+    "pilotTunnelId": "<YOUR_PILOT_TUNNEL_ID>",
+    "pilotTunnelName": "pilot-tunnel.example.com",
+    "pilotHostname": "pilot.example.com",
+    "protectedIdpIds": [],
+    "protectedAppIds": [],
+    "protectedWorkers": []
+  },
+  "tianshomeNetZoneId": "<YOUR_TUNNEL_ZONE_ID>",
+  "sshTunnelTargets": [
+    {
+      "key": "router1",
+      "tunnelId": "<YOUR_TUNNEL_ID>",
+      "tunnelName": "router1.example.com",
+      "hostname": "router1-ssh.example.com",
+      "service": "ssh://198.51.100.10:22",
+      "cnameTarget": "<YOUR_TUNNEL_ID>.cfargotunnel.com"
+    }
+  ],
+  "pilotDestinations": [
+    { "type": "public", "uri": "pilot.example.com" }
+  ],
+  "fullDestinations": [
+    { "type": "public", "uri": "*.example.com" },
+    { "type": "public", "uri": "example.com" }
+  ]
+}

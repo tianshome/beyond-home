@@ -1,0 +1,69 @@
+# =============================================================================
+# OpenPubkey SSH (opkssh) Reference Configuration for https://auth.j7n.moe
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# A) Server: /etc/opk/providers
+#    Permissions: sudo chown root:opksshuser /etc/opk/providers && sudo chmod 640
+#    Columns: <ISSUER_URL> <EXPECTED_AUD_CLIENT_ID> <MAX_LIFETIME>
+#    Lifetime options: 12h, 24h, 48h, 1week, oidc, oidc_refreshed
+#    (Use `oidc` to strictly honor auth.j7n.moe's 1h id_token exp!)
+# -----------------------------------------------------------------------------
+https://auth.j7n.moe <OPKSSH_CLIENT_ID> oidc
+
+# -----------------------------------------------------------------------------
+# B) Server: /etc/opk/auth_id
+#    Permissions: sudo chown root:opksshuser /etc/opk/auth_id && sudo chmod 640
+#    Columns: <LOCAL_LINUX_USER> <EMAIL_OR_SUB_OR_OIDC_CLAIM> <ISSUER_URL>
+# -----------------------------------------------------------------------------
+# Map exact email:
+# ubuntu admin@j7n.moe https://auth.j7n.moe
+
+# Map custom `groups` claim array (requires scope `openid email profile` or groups included):
+ubuntu oidc:groups:j7n-access https://auth.j7n.moe
+root oidc:groups:admins https://auth.j7n.moe
+
+# -----------------------------------------------------------------------------
+# C) Server: /etc/opk/config.yml (optional — enables JWKS caching & denylists)
+#    Permissions: sudo chown root:opksshuser /etc/opk/config.yml && sudo chmod 640
+#    Cache dir must exist, owned by opksshuser, mode 0700 (not world-writable).
+# -----------------------------------------------------------------------------
+---
+cache:
+  base_dir: /var/cache/opkssh
+  max_age: 1h
+  fallback_max_age: 24h
+
+# Example safety denylists (evaluated before /etc/opk/auth_id):
+# deny_emails:
+#   - "revoked@j7n.moe"
+# deny_users:
+#   - "nobody"
+
+# -----------------------------------------------------------------------------
+# D) Client: ~/.opk/config.yml
+#    Generate starter file with: opkssh login --create-config
+#    NOTE: auth.j7n.moe v1 requires client_secret unless updated to allow
+#    public PKCE clients (`token_endpoint_auth_method: "none"`).
+#    Register redirect_uris below in auth.j7n.moe oidc_clients before login.
+# -----------------------------------------------------------------------------
+---
+default_provider: j7n
+
+providers:
+  - alias: j7n
+    issuer: https://auth.j7n.moe
+    client_id: <OPKSSH_CLIENT_ID>
+    # Omit client_secret once auth.j7n.moe supports public PKCE native clients:
+    # client_secret: <NON_SENSITIVE_NATIVE_CLIENT_SECRET_IF_REQUIRED>
+    scopes: openid email profile
+    redirect_uris:
+      - http://localhost:3000/login-callback
+      - http://localhost:10001/login-callback
+      - http://localhost:11110/login-callback
+    # Set true on headless jumpboxes/terminals with no local browser (requires
+    # RFC 8628 device_authorization_endpoint extension on auth.j7n.moe):
+    # device_flow: true
+    # Keep false! Setting true embeds your bearer access_token in the SSH cert
+    # sent to every host you connect to.
+    send_access_token: false

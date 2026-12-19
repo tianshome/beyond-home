@@ -1,0 +1,91 @@
+name: Release j7n-ssh-agent
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache-dependency-path: agent/go.sum
+
+      - name: Validate installer and run Go tests
+        run: |
+          set -euo pipefail
+          bash -n scripts/install.sh
+          cd agent
+          go test -v ./...
+
+      - name: Build release binaries and checksums
+        run: |
+          set -euo pipefail
+          cd agent
+          VERSION="$RELEASE_TAG" SKIP_LOCAL_ASSETS=1 ./build.sh
+          cp ../scripts/install.sh dist/install.sh
+          chmod 0755 dist/install.sh
+          (
+            cd dist
+            sha256sum j7n-ssh-agent-linux-* install.sh > SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: j7n-ssh-agent-${{ env.RELEASE_TAG }}
+          path: agent/dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              agent/dist/j7n-ssh-agent-linux-amd64 \
+              agent/dist/j7n-ssh-agent-linux-arm64 \
+              agent/dist/j7n-ssh-agent-linux-armv7 \
+              agent/dist/j7n-ssh-agent-linux-riscv64 \
+              agent/dist/install.sh \
+              agent/dist/SHA256SUMS \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              agent/dist/j7n-ssh-agent-linux-amd64 \
+              agent/dist/j7n-ssh-agent-linux-arm64 \
+              agent/dist/j7n-ssh-agent-linux-armv7 \
+              agent/dist/j7n-ssh-agent-linux-riscv64 \
+              agent/dist/install.sh \
+              agent/dist/SHA256SUMS \
+              --title "j7n-ssh-agent ${RELEASE_TAG}" \
+              --generate-notes \
+              --latest
+          fi

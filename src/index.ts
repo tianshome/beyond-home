@@ -1,0 +1,3076 @@
+import { Hono, type Context } from "hono";
+import {
+  constantTimeEqual,
+  decryptSecret,
+  encryptSecret,
+  generateOneTimeCode,
+  generateRecoveryCodes,
+  hashPassword,
+  isValidNormalizedOneTimeCode,
+  normalizeOneTimeCode,
+  normalizeRecoveryCode,
+  parseCookies,
+  randomId,
+  randomToken,
+  safeInternalRedirect,
+  serializeCookie,
+  sha256Hex,
+  verifyPassword,
+} from "./crypto.ts";
+import {
+  allocateSshCertAuditRow,
+  assignUserToGroup,
+  consumeOneTimeCode,
+  consumeRecoveryCode,
+  countUnusedRecoveryCodes,
+  createOneTimeCode,
+  createSession,
+  decideDeviceCode,
+  deleteOtherUserSessions,
+  deleteSessionByHash,
+  deleteUserSessionById,
+  ensureGroup,
+  findActiveSession,
+  findCredentialById,
+  findDeviceCodeByUserHash,
+  findOidcClient,
+  findOneTimeCodeByHash,
+  findSshCertBySerial,
+  findUserById,
+  findUserByIdentifier,
+  findValidInviteToken,
+  getChallengeCoordinator,
+  getIpCoordinator,
+  getSshSessionCoordinator,
+  getUserCoordinator,
+  getUserGroups,
+  listActiveUserSessions,
+  listOneTimeCodesAdmin,
+  listRevokedSshSerials,
+  listSshCertAudits,
+  listUserCredentials,
+  listUserOneTimeCodes,
+  markInviteTokenUsed,
+  parseJsonStringArray,
+  replaceRecoveryCodes,
+  revokeOneTimeCode,
+  revokeSshCertBySerial,
+  updateSshCertKeyId,
+  updateTotpLastStepIfGreater,
+  writeAuditLog,
+} from "./db.ts";
+import {
+  buildJwksDocument,
+  buildOpenIdConfiguration,
+  handleDeviceAuthorization,
+  handleTokenExchange,
+  handleUserInfo,
+  issueAuthorizationCode,
+  resolveBearerAccessToken,
+  validateAuthorizeRequest,
+} from "./oidc.ts";
+import {
+  SSH_AGENT_CERT_TTL_SECONDS,
+  SSH_AGENT_SESSION_TTL_SECONDS,
+  buildCertKeyId,
+  clampSshCertTtl,
+  computeOpenSshFingerprint,
+  formatOpenSshEd25519Pubkey,
+  generateDeviceUserCode,
+  importEd25519CaKeys,
+  isFreshMfaSession,
+  normalizeUserCode,
+  parseOpenSshEd25519Pubkey,
+  resolveAuthorizedPrincipals,
+  resolveTargetUserPrincipals,
+  signOpenSshEd25519UserCert,
+} from "./ssh-ca.ts";
+import {
+  base32Decode,
+  base32Encode,
+  buildOtpauthUri,
+  generateTotpSecret,
+  verifyTotpCode,
+} from "./totp.ts";
+import {
+  AUTH_CLIENT_JS,
+  AUTH_STYLES_CSS,
+  renderDevicePage,
+  renderEnrollPage,
+  renderErrorPage,
+  renderHomePage,
+  renderLoginPage,
+  renderLogoutPage,
+  renderQrSvg,
+  renderSshApprovePage,
+  type ActiveSessionSummary,
+  type CredentialSummary,
+  type OtcSummary,
+} from "./ui.ts";
+import type { Env, OneTimeCodeWithSessionRow, SessionRow, UserRow } from "./types.ts";
+import {
+  createCredentialRegistrationOptions,
+  createPasskeyAuthOptions,
+  createU2fAuthOptions,
+  verifyWebAuthnAssertion,
+  verifyWebAuthnRegistration,
+  type CredentialKind,
+} from "./webauthn.ts";
+
+export { AuthCoordinator } from "./do-limiter.ts";
+
+const COOKIE_SSO = "__Host-sso_sess";
+const COOKIE_ENROLL = "__Host-enroll_sess";
+const COOKIE_CSRF = "__Host-csrf";
+const SSO_TTL_SECONDS = 86_400;
+const ENROLL_TTL_SECONDS = 3_600;
+const CHALLENGE_TTL_MS = 300_000;
+const STEPUP_TTL_MS = 300_000;
+const TOTP_PENDING_TTL_MS = 600_000;
+const ACCESS_LOGOUT_URL = "https://tianshome.cloudflareaccess.com/cdn-cgi/access/logout";
+const OTC_MIN_CODE_TTL_SECONDS = 60;
+const OTC_DEFAULT_CODE_TTL_SECONDS = 300;
+const OTC_MAX_CODE_TTL_SECONDS = 3600;
+const OTC_MIN_SESSION_TTL_SECONDS = 300;
+const OTC_DEFAULT_SESSION_TTL_SECONDS = 3600;
+const OTC_MAX_SESSION_TTL_SECONDS = 43_200;
+
+function isUntrustedOtcSession(session: SessionRow): boolean {
+  return parseJsonStringArray(session.amr_json).includes("otc");
+}
+
+function isTrustedSsoSession(session: SessionRow): boolean {
+  return session.purpose === "sso" && !isUntrustedOtcSession(session);
+}
+
+function clampOtcCodeTtl(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return OTC_DEFAULT_CODE_TTL_SECONDS;
+  return Math.min(Math.max(Math.floor(num), OTC_MIN_CODE_TTL_SECONDS), OTC_MAX_CODE_TTL_SECONDS);
+}
+
+function clampOtcSessionTtl(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return OTC_DEFAULT_SESSION_TTL_SECONDS;
+  return Math.min(
+    Math.max(Math.floor(num), OTC_MIN_SESSION_TTL_SECONDS),
+    OTC_MAX_SESSION_TTL_SECONDS,
+  );
+}
+
+function toOtcSummaries(rows: OneTimeCodeWithSessionRow[]): OtcSummary[] {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  return rows.map((row) => {
+    const hasActiveSession = Boolean(row.active_session_expires_at && row.active_session_expires_at > nowSeconds);
+    let status: OtcSummary["status"];
+    if (row.revoked_at) {
+      status = "revoked";
+    } else if (row.used_at) {
+      status = hasActiveSession ? "active_session" : "used";
+    } else if (row.expires_at <= nowSeconds) {
+      status = "expired";
+    } else {
+      status = "pending";
+    }
+    return {
+      id: row.id,
+      codePrefix: row.code_prefix,
+      label: row.label,
+      status,
+      codeTtlSeconds: row.code_ttl_seconds,
+      sessionTtlSeconds: row.session_ttl_seconds,
+      expiresAt: row.expires_at,
+      usedAt: row.used_at,
+      usedByIp: row.used_by_ip,
+      revokedAt: row.revoked_at,
+      activeSessionExpiresAt: hasActiveSession ? row.active_session_expires_at : null,
+      createdAt: row.created_at,
+    };
+  });
+}
+
+function toActiveSessionSummaries(rows: SessionRow[], currentSessionId: string): ActiveSessionSummary[] {
+  return rows.map((row) => ({
+    id: row.id,
+    isCurrent: row.id === currentSessionId,
+    isUntrusted: isUntrustedOtcSession(row),
+    amr: parseJsonStringArray(row.amr_json),
+    ipAddress: row.ip_address,
+    userAgent: row.user_agent,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+  }));
+}
+
+const CSP_HEADER =
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://tianshome.cloudflareaccess.com";
+
+type AppContext = Context<{ Bindings: Env }>;
+
+const app = new Hono<{ Bindings: Env }>();
+
+function getClientIp(c: AppContext): string {
+  return (
+    c.req.header("cf-connecting-ip") ??
+    c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ??
+    "0.0.0.0"
+  );
+}
+
+function getExpectedOrigin(env: Env): string {
+  return env.ISSUER_URL.replace(/\/+$/g, "");
+}
+
+function ensureCsrfCookie(c: AppContext): string {
+  const cookies = parseCookies(c.req.header("cookie"));
+  const existing = cookies[COOKIE_CSRF];
+  if (existing && /^[A-Za-z0-9\-_]{32,}$/.test(existing)) {
+    return existing;
+  }
+  const fresh = randomToken(32);
+  c.header(
+    "Set-Cookie",
+    serializeCookie(COOKIE_CSRF, fresh, {
+      maxAge: SSO_TTL_SECONDS,
+      httpOnly: true,
+      secure: true,
+      sameSite: "Lax",
+      path: "/",
+    }),
+    { append: true },
+  );
+  return fresh;
+}
+
+function setSessionCookie(c: AppContext, name: string, rawToken: string, maxAge: number): void {
+  c.header(
+    "Set-Cookie",
+    serializeCookie(name, rawToken, {
+      maxAge,
+      httpOnly: true,
+      secure: true,
+      sameSite: "Lax",
+      path: "/",
+    }),
+    { append: true },
+  );
+}
+
+function clearCookie(c: AppContext, name: string): void {
+  c.header(
+    "Set-Cookie",
+    serializeCookie(name, "", {
+      maxAge: 0,
+      httpOnly: true,
+      secure: true,
+      sameSite: "Lax",
+      path: "/",
+    }),
+    { append: true },
+  );
+}
+
+function htmlResponse(c: AppContext, status: number, html: string): Response {
+  c.header("Content-Security-Policy", CSP_HEADER);
+  c.header("Cache-Control", "no-store");
+  return c.html(html, status as 200);
+}
+
+function errorHtml(c: AppContext, status: number, title: string, message: string): Response {
+  return htmlResponse(c, status, renderErrorPage({ status, title, message }));
+}
+
+function sanitizeOptionalReturnTo(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    !trimmed.startsWith("/") ||
+    trimmed.startsWith("//") ||
+    trimmed.includes("\\") ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed, "https://auth.j7n.moe");
+    if (parsed.origin !== "https://auth.j7n.moe") return undefined;
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function buildPostAuthRedirect(authorizeQuery: unknown, returnTo?: unknown): string {
+  if (typeof authorizeQuery === "string") {
+    const cleaned = authorizeQuery.trim().replace(/^\?+/, "");
+    if (cleaned) {
+      const params = new URLSearchParams(cleaned);
+      if (params.get("client_id") && params.get("redirect_uri")) {
+        return `/oauth2/authorize?${cleaned}`;
+      }
+    }
+  }
+  const safeReturn = sanitizeOptionalReturnTo(returnTo);
+  if (safeReturn) return safeInternalRedirect(safeReturn);
+  return "/account";
+}
+
+function parseRequestedPrincipals(input: unknown): string[] | undefined {
+  if (Array.isArray(input)) {
+    return input.filter((p): p is string => typeof p === "string").map((p) => p.trim()).filter(Boolean);
+  }
+  if (typeof input === "string" && input.trim().length > 0) {
+    return input.split(",").map((p) => p.trim()).filter(Boolean);
+  }
+  return undefined;
+}
+
+function formatDeviceUserCode(raw: string): string {
+  const norm = normalizeUserCode(raw);
+  if (norm.length === 8) return `${norm.slice(0, 4)}-${norm.slice(4, 8)}`;
+  return norm;
+}
+
+function decodeBase64Raw(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(b64.replace(/\s+/g, ""));
+  const buf = new ArrayBuffer(bin.length);
+  const out = new Uint8Array(buf);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function issueSignedSshCertificate(
+  c: AppContext,
+  opts: {
+    user: UserRow;
+    groups: string[];
+    amr: string[];
+    authTime: number;
+    issuedVia: "device-cli" | "portal" | "admin-api" | "router-agent";
+    publicKey: string;
+    requestedPrincipals?: string[];
+    ttlSeconds?: number;
+    enforceFreshMfaForAdmin: boolean;
+    routerName?: string;
+    sshClientIp?: string;
+  },
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  let userPubkeyRaw: Uint8Array<ArrayBuffer>;
+  try {
+    userPubkeyRaw = parseOpenSshEd25519Pubkey(opts.publicKey);
+  } catch (err) {
+    return {
+      status: 400,
+      body: { error: err instanceof Error ? err.message : "Invalid ssh-ed25519 public key." },
+    };
+  }
+
+  const authz = resolveAuthorizedPrincipals(
+    opts.groups,
+    opts.user.username,
+    opts.requestedPrincipals,
+  );
+  if (!authz.ok) {
+    return { status: 403, body: { error: authz.error } };
+  }
+
+  if (opts.enforceFreshMfaForAdmin && authz.isAdminGrant && !isFreshMfaSession(opts.authTime, opts.amr)) {
+    return {
+      status: 403,
+      body: {
+        error: "Fresh MFA authentication (within 1 hour) is required for admin SSH certificates.",
+        reauthUrl: "/login?return_to=%2Faccount",
+      },
+    };
+  }
+
+  const ttl = clampSshCertTtl(opts.ttlSeconds);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const validAfter = nowSeconds - 60;
+  const validBefore = nowSeconds + ttl;
+  const fingerprint = await computeOpenSshFingerprint(userPubkeyRaw);
+
+  const serial = await allocateSshCertAuditRow(c.env.DB, {
+    userId: opts.user.id,
+    principals: authz.principals,
+    pubkeyFingerprint: fingerprint,
+    amr: opts.amr,
+    issuedVia: opts.issuedVia,
+    ipAddress: getClientIp(c),
+    validAfter,
+    validBefore,
+  });
+
+  const keyId = buildCertKeyId({
+    email: opts.user.email,
+    amr: opts.amr,
+    issuedVia: opts.issuedVia,
+    serial,
+    routerName: opts.routerName,
+  });
+  await updateSshCertKeyId(c.env.DB, serial, keyId);
+
+  let signed;
+  try {
+    const { privateKey, caPubkeyRaw } = await importEd25519CaKeys(
+      c.env.SSH_CA_ED25519_PKCS8_B64,
+      c.env.SSH_CA_ED25519_PUB_RAW_B64,
+    );
+    signed = await signOpenSshEd25519UserCert({
+      userPubkeyRaw,
+      caPrivateKey: privateKey,
+      caPubkeyRaw,
+      serial: BigInt(serial),
+      keyId,
+      principals: authz.principals,
+      ttlSeconds: ttl,
+      clockSkewSeconds: 60,
+      allowAgentForwarding: authz.isAdminGrant,
+      allowPortForwarding: authz.isAdminGrant,
+      allowX11Forwarding: false,
+      nowSeconds,
+    });
+  } catch (err) {
+    await revokeSshCertBySerial(c.env.DB, serial, "signing_failed");
+    console.error("SSH cert signing error:", err instanceof Error ? err.message : "unknown");
+    return { status: 500, body: { error: "Failed to sign SSH certificate." } };
+  }
+
+  await writeAuditLog(c.env.DB, {
+    eventType: "ssh.cert_issued",
+    userId: opts.user.id,
+    actor: opts.issuedVia === "admin-api" ? "admin-api" : opts.user.email,
+    ipAddress: getClientIp(c),
+    metadata: {
+      serial,
+      principals: authz.principals,
+      fingerprint,
+      issuedVia: opts.issuedVia,
+      validBefore: signed.validBefore,
+      ...(opts.routerName ? { routerName: opts.routerName } : {}),
+      ...(opts.sshClientIp ? { sshClientIp: opts.sshClientIp } : {}),
+    },
+  });
+
+  return {
+    status: 200,
+    body: {
+      serial,
+      certificate: signed.certificate,
+      keyId: signed.keyId,
+      principals: signed.principals,
+      fingerprint: signed.fingerprint,
+      validAfter: signed.validAfter,
+      validBefore: signed.validBefore,
+      expiresAt: new Date(signed.validBefore * 1000).toISOString(),
+    },
+  };
+}
+
+function toCredentialSummaries(
+  rows: Array<{
+    id: string;
+    kind: "passkey" | "u2f";
+    name: string;
+    created_at: string;
+    last_used_at: string | null;
+  }>,
+): CredentialSummary[] {
+  return rows.map((row) => ({
+    id: row.id,
+    kind: row.kind,
+    name: row.name,
+    createdAt: row.created_at,
+    lastUsedAt: row.last_used_at,
+  }));
+}
+
+async function getSessionFromCookie(
+  c: AppContext,
+  cookieName: string,
+  purpose: "sso" | "enroll",
+): Promise<SessionRow | null> {
+  const cookies = parseCookies(c.req.header("cookie"));
+  const raw = cookies[cookieName];
+  if (!raw || raw.length < 20) return null;
+  const tokenHash = await sha256Hex(raw);
+  return findActiveSession(c.env.DB, tokenHash, purpose);
+}
+
+async function getAccountSession(
+  c: AppContext,
+): Promise<{ session: SessionRow; user: UserRow; kind: "sso" | "enroll" } | null> {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  if (ssoSession && isTrustedSsoSession(ssoSession)) {
+    const user = await findUserById(c.env.DB, ssoSession.user_id);
+    if (user && user.status === "active") return { session: ssoSession, user, kind: "sso" };
+  }
+  const enrollSession = await getSessionFromCookie(c, COOKIE_ENROLL, "enroll");
+  if (enrollSession) {
+    const user = await findUserById(c.env.DB, enrollSession.user_id);
+    if (user && user.status === "active") return { session: enrollSession, user, kind: "enroll" };
+  }
+  return null;
+}
+
+async function requireTrustedSsoSession(
+  c: AppContext,
+): Promise<{ session: SessionRow; user: UserRow } | null> {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  if (!ssoSession || !isTrustedSsoSession(ssoSession)) return null;
+  const user = await findUserById(c.env.DB, ssoSession.user_id);
+  if (!user || user.status !== "active") return null;
+  return { session: ssoSession, user };
+}
+
+async function issueSsoSession(
+  c: AppContext,
+  user: UserRow,
+  amr: string[],
+): Promise<void> {
+  const rawToken = randomToken(32);
+  const tokenHash = await sha256Hex(rawToken);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  await createSession(c.env.DB, {
+    tokenHash,
+    userId: user.id,
+    purpose: "sso",
+    amr,
+    authTime: nowSeconds,
+    expiresAt: nowSeconds + SSO_TTL_SECONDS,
+    ipAddress: getClientIp(c),
+    userAgent: c.req.header("user-agent") ?? null,
+  });
+  setSessionCookie(c, COOKIE_SSO, rawToken, SSO_TTL_SECONDS);
+}
+
+async function verifyCsrfRequest(c: AppContext, formToken?: string): Promise<boolean> {
+  const cookies = parseCookies(c.req.header("cookie"));
+  const cookieToken = cookies[COOKIE_CSRF];
+  const submitted = c.req.header("x-csrf-token") ?? formToken ?? "";
+  if (!cookieToken || !submitted) return false;
+  return constantTimeEqual(submitted, cookieToken);
+}
+
+async function requireAdminBearer(c: AppContext): Promise<boolean> {
+  const auth = c.req.header("authorization") ?? "";
+  const match = /^Bearer\s+(\S+)\s*$/i.exec(auth);
+  if (!match || !match[1]) return false;
+  const candidateHash = await sha256Hex(match[1]);
+  return constantTimeEqual(candidateHash, c.env.ADMIN_API_TOKEN_HASH);
+}
+
+async function requireSshAgentBearer(c: AppContext): Promise<"ok" | "unconfigured" | "unauthorized"> {
+  const expectedHash = c.env.SSH_AGENT_TOKEN_HASH;
+  if (!expectedHash) return "unconfigured";
+  const auth = c.req.header("authorization") ?? "";
+  const match = /^Bearer\s+(\S+)\s*$/i.exec(auth);
+  if (!match || !match[1]) return "unauthorized";
+  const candidateHash = await sha256Hex(match[1]);
+  return (await constantTimeEqual(candidateHash, expectedHash)) ? "ok" : "unauthorized";
+}
+
+async function readJsonBody<T>(c: AppContext): Promise<T | null> {
+  try {
+    return (await c.req.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function verifyTotpOrRecovery(
+  env: Env,
+  user: UserRow,
+  rawCode: string,
+): Promise<{ ok: boolean; amrFactor?: "otp" | "rc" }> {
+  const trimmed = rawCode.trim();
+  if (/^\d{6}$/.test(trimmed.replace(/\s+/g, ""))) {
+    if (user.totp_enabled !== 1 || !user.totp_secret_enc) {
+      return { ok: false };
+    }
+    let secretBase32: string;
+    try {
+      secretBase32 = await decryptSecret(user.totp_secret_enc, env.SSO_ENCRYPTION_KEY);
+    } catch {
+      return { ok: false };
+    }
+    const secretBytes = base32Decode(secretBase32);
+    const verifyRes = await verifyTotpCode(secretBytes, trimmed, Date.now(), 1, 30, 6);
+    if (!verifyRes.valid || verifyRes.matchedStep === null) {
+      return { ok: false };
+    }
+    const userCoord = getUserCoordinator(env, user.id);
+    const doOk = await userCoord.checkAndRecordTotpStep(user.id, verifyRes.matchedStep);
+    if (!doOk) {
+      return { ok: false };
+    }
+    const dbOk = await updateTotpLastStepIfGreater(env.DB, user.id, verifyRes.matchedStep);
+    if (!dbOk) {
+      return { ok: false };
+    }
+    return { ok: true, amrFactor: "otp" };
+  }
+
+  const normalizedRc = normalizeRecoveryCode(trimmed);
+  if (normalizedRc.length >= 8) {
+    const rcHash = await sha256Hex(normalizedRc);
+    const consumed = await consumeRecoveryCode(env.DB, user.id, rcHash);
+    if (consumed) {
+      return { ok: true, amrFactor: "rc" };
+    }
+  }
+  return { ok: false };
+}
+
+// Global security headers middleware
+app.use("*", async (c, next) => {
+  await next();
+  c.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  c.header("X-Content-Type-Options", "nosniff");
+  c.header("Referrer-Policy", "strict-origin-when-cross-origin");
+});
+
+// CSRF protection on all state-changing browser auth/account endpoints
+app.use("/api/auth/*", async (c, next) => {
+  if (c.req.method === "POST" && !(await verifyCsrfRequest(c))) {
+    return c.json({ error: "Invalid or missing CSRF token." }, 403);
+  }
+  await next();
+});
+
+app.use("/api/account/*", async (c, next) => {
+  if (c.req.method === "POST" && !(await verifyCsrfRequest(c))) {
+    return c.json({ error: "Invalid or missing CSRF token." }, 403);
+  }
+  await next();
+});
+
+app.use("/api/device/*", async (c, next) => {
+  if (c.req.method === "POST" && !(await verifyCsrfRequest(c))) {
+    return c.json({ error: "Invalid or missing CSRF token." }, 403);
+  }
+  await next();
+});
+
+app.use("/api/ssh/web/*", async (c, next) => {
+  if (c.req.method === "POST" && !(await verifyCsrfRequest(c))) {
+    return c.json({ error: "Invalid or missing CSRF token." }, 403);
+  }
+  await next();
+});
+
+app.use("/api/ssh/agent/*", async (c, next) => {
+  const status = await requireSshAgentBearer(c);
+  if (status === "unconfigured") {
+    return c.json({ error: "SSH agent endpoint is not configured." }, 503);
+  }
+  if (status !== "ok") {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  await next();
+});
+
+// Admin API auth middleware
+app.use("/api/admin/*", async (c, next) => {
+  if (!(await requireAdminBearer(c))) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  await next();
+});
+
+// Static UI assets (strict CSP script-src 'self' / style-src 'self')
+app.get("/static/auth.css", (c) => {
+  return new Response(AUTH_STYLES_CSS, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/css; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+    },
+  });
+});
+
+app.get("/static/auth.js", (c) => {
+  return new Response(AUTH_CLIENT_JS, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/javascript; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+    },
+  });
+});
+
+// OIDC 1.0 discovery & JWKS
+app.get("/.well-known/openid-configuration", (c) => {
+  return c.json(buildOpenIdConfiguration(c.env.ISSUER_URL), 200, {
+    "Cache-Control": "public, max-age=300",
+  });
+});
+
+app.get("/.well-known/jwks.json", (c) => {
+  return c.json(buildJwksDocument(c.env.OIDC_SIGNING_PUBLIC_JWK), 200, {
+    "Cache-Control": "public, max-age=300",
+  });
+});
+
+// OIDC Authorization Endpoint
+app.get("/oauth2/authorize", async (c) => {
+  const url = new URL(c.req.url);
+  const validation = await validateAuthorizeRequest(c.env, url.searchParams);
+  if (!validation.ok) {
+    if (validation.safeRedirectUrl) {
+      return c.redirect(validation.safeRedirectUrl, 302);
+    }
+    return errorHtml(c, validation.status, "Authorization Error", validation.description);
+  }
+
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  const activeUser = ssoSession ? await findUserById(c.env.DB, ssoSession.user_id) : null;
+  const hasValidSso = Boolean(ssoSession && activeUser && activeUser.status === "active");
+
+  if (!hasValidSso || validation.prompt === "login") {
+    if (validation.prompt === "none") {
+      const errUrl = new URL(validation.redirectUri);
+      errUrl.searchParams.set("error", "login_required");
+      if (validation.state !== null) errUrl.searchParams.set("state", validation.state);
+      return c.redirect(errUrl.toString(), 302);
+    }
+    const csrfToken = ensureCsrfCookie(c);
+    return htmlResponse(
+      c,
+      200,
+      renderLoginPage({
+        authorizeQuery: url.search.replace(/^\?/, ""),
+        clientName: validation.clientName,
+        csrfToken,
+        rpId: c.env.RP_ID,
+      }),
+    );
+  }
+
+  const redirectTo = await issueAuthorizationCode(c.env, validation, ssoSession as SessionRow);
+  c.header("Cache-Control", "no-store");
+  return c.redirect(redirectTo, 302);
+});
+
+// OIDC Token Endpoint
+app.post("/oauth2/token", async (c) => {
+  const bodyText = await c.req.text();
+  const form = new URLSearchParams(bodyText);
+  const res = await handleTokenExchange(
+    c.env,
+    c.req.header("authorization") ?? null,
+    form,
+    getClientIp(c),
+  );
+  return c.json(res.body, res.status as 200, res.headers);
+});
+
+// OIDC UserInfo Endpoint (GET and POST per OIDC Core §5.3.1)
+app.get("/oauth2/userinfo", async (c) => {
+  const res = await handleUserInfo(c.env, c.req.header("authorization") ?? null);
+  return c.json(res.body, res.status as 200, res.headers);
+});
+
+app.post("/oauth2/userinfo", async (c) => {
+  let authHeader = c.req.header("authorization") ?? null;
+  if (!authHeader) {
+    const form = new URLSearchParams(await c.req.text());
+    const formToken = form.get("access_token");
+    if (formToken) authHeader = `Bearer ${formToken}`;
+  }
+  const res = await handleUserInfo(c.env, authHeader);
+  return c.json(res.body, res.status as 200, res.headers);
+});
+
+// Browser HTML pages
+app.get("/", async (c) => {
+  const csrfToken = ensureCsrfCookie(c);
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  let user: {
+    email: string;
+    displayName: string;
+    groups: string[];
+    isUntrusted?: boolean;
+    expiresAt?: number;
+  } | null = null;
+  if (ssoSession) {
+    const row = await findUserById(c.env.DB, ssoSession.user_id);
+    if (row && row.status === "active") {
+      user = {
+        email: row.email,
+        displayName: row.display_name,
+        groups: await getUserGroups(c.env.DB, row.id),
+        isUntrusted: isUntrustedOtcSession(ssoSession),
+        expiresAt: ssoSession.expires_at,
+      };
+    }
+  }
+  return htmlResponse(c, 200, renderHomePage({ user, csrfToken }));
+});
+
+// OIDC Device Authorization Endpoint (RFC 8628)
+app.post("/oauth2/device_authorization", async (c) => {
+  const ip = getClientIp(c);
+  const rl = await getIpCoordinator(c.env, ip).checkRateLimit("device_authz", 20, 60_000);
+  if (!rl.allowed) {
+    return c.json({ error: "slow_down", error_description: "Rate limit exceeded." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
+  const form = new URLSearchParams(await c.req.text());
+  const res = await handleDeviceAuthorization(c.env, form, ip);
+  return c.json(res.body, res.status as 200, res.headers);
+});
+
+app.get("/device", async (c) => {
+  const rawCode = c.req.query("code")?.trim() ?? "";
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  const user = ssoSession ? await findUserById(c.env.DB, ssoSession.user_id) : null;
+  const amr = ssoSession ? parseJsonStringArray(ssoSession.amr_json) : [];
+  const freshMfa = Boolean(
+    ssoSession &&
+      isTrustedSsoSession(ssoSession) &&
+      user &&
+      user.status === "active" &&
+      isFreshMfaSession(ssoSession.auth_time, amr),
+  );
+  if (!freshMfa || !user) {
+    const returnTarget = rawCode
+      ? `/device?code=${encodeURIComponent(rawCode)}`
+      : "/device";
+    return c.redirect(`/login?return_to=${encodeURIComponent(returnTarget)}`, 302);
+  }
+
+  const csrfToken = ensureCsrfCookie(c);
+  const groups = await getUserGroups(c.env.DB, user.id);
+
+  if (!rawCode) {
+    return htmlResponse(
+      c,
+      200,
+      renderDevicePage({
+        userEmail: user.email,
+        displayName: user.display_name,
+        groups,
+        csrfToken,
+      }),
+    );
+  }
+
+  const ip = getClientIp(c);
+  const [ipRl, userRl] = await Promise.all([
+    getIpCoordinator(c.env, ip).checkRateLimit("device_lookup", 5, 600_000),
+    getUserCoordinator(c.env, user.id).checkRateLimit("device_lookup", 5, 600_000),
+  ]);
+  if (!ipRl.allowed || !userRl.allowed) {
+    return htmlResponse(
+      c,
+      429,
+      renderDevicePage({
+        userEmail: user.email,
+        displayName: user.display_name,
+        groups,
+        csrfToken,
+        userCode: formatDeviceUserCode(rawCode),
+        error: "Too many device code lookups. Please wait 10 minutes before trying again.",
+      }),
+    );
+  }
+
+  const normCode = normalizeUserCode(rawCode);
+  const row = await findDeviceCodeByUserHash(c.env.DB, await sha256Hex(normCode));
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  if (!row || row.expires_at <= nowSeconds || row.status !== "pending") {
+    return htmlResponse(
+      c,
+      400,
+      renderDevicePage({
+        userEmail: user.email,
+        displayName: user.display_name,
+        groups,
+        csrfToken,
+        userCode: formatDeviceUserCode(rawCode),
+        error: "Device code is invalid, expired, or has already been used.",
+      }),
+    );
+  }
+
+  const client = await findOidcClient(c.env.DB, row.client_id);
+  return htmlResponse(
+    c,
+    200,
+    renderDevicePage({
+      userEmail: user.email,
+      displayName: user.display_name,
+      groups,
+      csrfToken,
+      userCode: formatDeviceUserCode(rawCode),
+      clientName: client?.name ?? row.client_id,
+      scope: row.scope,
+    }),
+  );
+});
+
+app.get("/login", async (c) => {
+  const csrfToken = ensureCsrfCookie(c);
+  const url = new URL(c.req.url);
+  const returnTo = sanitizeOptionalReturnTo(c.req.query("return_to"));
+  const params = new URLSearchParams(url.search);
+  params.delete("return_to");
+  const authorizeQuery = params.toString();
+  return htmlResponse(
+    c,
+    200,
+    renderLoginPage({
+      authorizeQuery,
+      returnTo,
+      csrfToken,
+      rpId: c.env.RP_ID,
+    }),
+  );
+});
+
+app.get("/enroll", async (c) => {
+  const token = c.req.query("token")?.trim();
+  const csrfToken = ensureCsrfCookie(c);
+
+  if (token) {
+    const ipLimit = await getIpCoordinator(c.env, getClientIp(c)).checkRateLimit(
+      "enroll_token",
+      20,
+      60_000,
+    );
+    if (!ipLimit.allowed) {
+      return errorHtml(c, 429, "Too Many Attempts", "Please wait a moment before trying again.");
+    }
+    const tokenHash = await sha256Hex(token);
+    const invite = await findValidInviteToken(c.env.DB, tokenHash);
+    if (!invite) {
+      return errorHtml(
+        c,
+        403,
+        "Invalid Enrollment Link",
+        "This enrollment link is invalid, expired, or has already been used.",
+      );
+    }
+    const consumed = await markInviteTokenUsed(c.env.DB, invite.id);
+    if (!consumed) {
+      return errorHtml(
+        c,
+        403,
+        "Enrollment Link Already Used",
+        "This single-use enrollment link has already been consumed.",
+      );
+    }
+    const user = await findUserById(c.env.DB, invite.user_id);
+    if (!user || user.status !== "active") {
+      return errorHtml(c, 403, "Account Unavailable", "The invited account is not active.");
+    }
+
+    const rawEnrollToken = randomToken(32);
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    await createSession(c.env.DB, {
+      tokenHash: await sha256Hex(rawEnrollToken),
+      userId: user.id,
+      purpose: "enroll",
+      amr: ["invite"],
+      authTime: nowSeconds,
+      expiresAt: nowSeconds + ENROLL_TTL_SECONDS,
+      ipAddress: getClientIp(c),
+      userAgent: c.req.header("user-agent") ?? null,
+    });
+    setSessionCookie(c, COOKIE_ENROLL, rawEnrollToken, ENROLL_TTL_SECONDS);
+    await writeAuditLog(c.env.DB, {
+      eventType: "enroll.started",
+      userId: user.id,
+      actor: user.email,
+      ipAddress: getClientIp(c),
+    });
+    return c.redirect("/enroll", 302);
+  }
+
+  const accountCtx = await getAccountSession(c);
+  if (!accountCtx) {
+    return errorHtml(
+      c,
+      403,
+      "Enrollment Session Required",
+      "Open a valid single-use enrollment link or sign in to manage your credentials.",
+    );
+  }
+
+  const [groups, creds] = await Promise.all([
+    getUserGroups(c.env.DB, accountCtx.user.id),
+    listUserCredentials(c.env.DB, accountCtx.user.id),
+  ]);
+  return htmlResponse(
+    c,
+    200,
+    renderEnrollPage({
+      userEmail: accountCtx.user.email,
+      displayName: accountCtx.user.display_name,
+      groups,
+      csrfToken,
+      rpId: c.env.RP_ID,
+      hasPassword: Boolean(accountCtx.user.password_hash),
+      hasTotp: accountCtx.user.totp_enabled === 1,
+      credentials: toCredentialSummaries(creds),
+    }),
+  );
+});
+
+app.get("/account", async (c) => {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  if (!ssoSession) {
+    return c.redirect("/login", 302);
+  }
+  if (isUntrustedOtcSession(ssoSession)) {
+    return c.redirect("/", 302);
+  }
+  const user = await findUserById(c.env.DB, ssoSession.user_id);
+  if (!user || user.status !== "active") {
+    clearCookie(c, COOKIE_SSO);
+    return c.redirect("/login", 302);
+  }
+  const csrfToken = ensureCsrfCookie(c);
+  const [groups, creds, otcs, sessions] = await Promise.all([
+    getUserGroups(c.env.DB, user.id),
+    listUserCredentials(c.env.DB, user.id),
+    listUserOneTimeCodes(c.env.DB, user.id, 20),
+    listActiveUserSessions(c.env.DB, user.id),
+  ]);
+  return htmlResponse(
+    c,
+    200,
+    renderEnrollPage({
+      userEmail: user.email,
+      displayName: user.display_name,
+      groups,
+      csrfToken,
+      rpId: c.env.RP_ID,
+      hasPassword: Boolean(user.password_hash),
+      hasTotp: user.totp_enabled === 1,
+      credentials: toCredentialSummaries(creds),
+      isTrustedPortal: true,
+      currentSessionId: ssoSession.id,
+      oneTimeCodes: toOtcSummaries(otcs),
+      activeSessions: toActiveSessionSummaries(sessions, ssoSession.id),
+    }),
+  );
+});
+
+app.get("/logout", async (c) => {
+  const csrfToken = ensureCsrfCookie(c);
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  let user: {
+    email: string;
+    displayName: string;
+    isUntrusted?: boolean;
+    expiresAt?: number;
+  } | null = null;
+  if (ssoSession) {
+    const row = await findUserById(c.env.DB, ssoSession.user_id);
+    if (row && row.status === "active") {
+      user = {
+        email: row.email,
+        displayName: row.display_name,
+        isUntrusted: isUntrustedOtcSession(ssoSession),
+        expiresAt: ssoSession.expires_at,
+      };
+    }
+  }
+  return htmlResponse(c, 200, renderLogoutPage({ user, csrfToken }));
+});
+
+app.post("/logout", async (c) => {
+  const contentType = c.req.header("content-type") ?? "";
+  let formCsrf: string | undefined;
+  let includeAccess = false;
+  if (contentType.includes("application/x-www-form-urlencoded")) {
+    const form = new URLSearchParams(await c.req.text());
+    formCsrf = form.get("csrf_token") ?? undefined;
+    includeAccess = form.get("include_access") === "1" || form.get("include_access") === "true";
+  } else if (contentType.includes("application/json")) {
+    const body = await readJsonBody<{ includeAccess?: boolean; csrf_token?: string }>(c);
+    formCsrf = body?.csrf_token;
+    includeAccess = body?.includeAccess === true;
+  }
+  if (!(await verifyCsrfRequest(c, formCsrf))) {
+    return c.json({ error: "Invalid CSRF token." }, 403);
+  }
+  const cookies = parseCookies(c.req.header("cookie"));
+  let auditUserId: string | null = null;
+  let auditActor: string | null = null;
+  if (cookies[COOKIE_SSO]) {
+    const tokenHash = await sha256Hex(cookies[COOKIE_SSO]);
+    const existing = await findActiveSession(c.env.DB, tokenHash, "sso");
+    if (existing) {
+      auditUserId = existing.user_id;
+      const u = await findUserById(c.env.DB, existing.user_id);
+      auditActor = u?.email ?? null;
+    }
+    await deleteSessionByHash(c.env.DB, tokenHash);
+  }
+  if (cookies[COOKIE_ENROLL]) {
+    await deleteSessionByHash(c.env.DB, await sha256Hex(cookies[COOKIE_ENROLL]));
+  }
+  clearCookie(c, COOKIE_SSO);
+  clearCookie(c, COOKIE_ENROLL);
+  if (auditUserId) {
+    await writeAuditLog(c.env.DB, {
+      eventType: "auth.logout",
+      userId: auditUserId,
+      actor: auditActor,
+      ipAddress: getClientIp(c),
+      metadata: { includeAccess },
+    });
+  }
+  const redirectTo = includeAccess ? ACCESS_LOGOUT_URL : "/";
+  const accept = c.req.header("accept") ?? "";
+  if (accept.includes("application/json") || contentType.includes("application/json")) {
+    return c.json({ ok: true, redirectTo });
+  }
+  return c.redirect(redirectTo, 302);
+});
+
+// ---- Auth APIs ----
+
+app.post("/api/auth/passkey/options", async (c) => {
+  const ip = getClientIp(c);
+  const rl = await getIpCoordinator(c.env, ip).checkRateLimit("passkey_opt", 60, 60_000);
+  if (!rl.allowed) {
+    return c.json({ error: "Rate limit exceeded." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
+  const options = await createPasskeyAuthOptions(c.env.RP_ID);
+  const challengeId = randomToken(24);
+  const coord = await getChallengeCoordinator(c.env, challengeId);
+  await coord.storeChallenge(
+    challengeId,
+    JSON.stringify({ type: "passkey_auth", challenge: options.challenge }),
+    CHALLENGE_TTL_MS,
+  );
+  return c.json({ options, challengeId });
+});
+
+app.post("/api/auth/passkey/verify", async (c) => {
+  const ip = getClientIp(c);
+  const rl = await getIpCoordinator(c.env, ip).checkRateLimit("passkey_ver", 30, 60_000);
+  if (!rl.allowed) {
+    return c.json({ error: "Rate limit exceeded." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
+  const body = await readJsonBody<{
+    challengeId?: string;
+    credential?: Parameters<typeof verifyWebAuthnAssertion>[0]["response"];
+    authorizeQuery?: string;
+    returnTo?: string;
+  }>(c);
+  if (!body?.challengeId || !body.credential?.id) {
+    return c.json({ error: "Invalid passkey verification payload." }, 400);
+  }
+  const coord = await getChallengeCoordinator(c.env, body.challengeId);
+  const rawChallenge = await coord.consumeChallenge(body.challengeId);
+  if (!rawChallenge) {
+    return c.json({ error: "Challenge expired or already used." }, 400);
+  }
+  const parsedChallenge = JSON.parse(rawChallenge) as { type: string; challenge: string };
+  if (parsedChallenge.type !== "passkey_auth") {
+    return c.json({ error: "Invalid challenge type." }, 400);
+  }
+
+  const storedCred = await findCredentialById(c.env.DB, body.credential.id);
+  if (!storedCred) {
+    return c.json({ error: "Passkey not recognized." }, 401);
+  }
+  const user = await findUserById(c.env.DB, storedCred.user_id);
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Account is inactive." }, 401);
+  }
+
+  let verified;
+  try {
+    verified = await verifyWebAuthnAssertion({
+      response: body.credential,
+      expectedChallenge: parsedChallenge.challenge,
+      expectedOrigin: getExpectedOrigin(c.env),
+      expectedRpId: c.env.RP_ID,
+      storedCredential: storedCred,
+      requireUserVerification: false,
+    });
+  } catch {
+    return c.json({ error: "Passkey verification failed." }, 401);
+  }
+  if (!verified.verified) {
+    return c.json({ error: "Passkey verification failed." }, 401);
+  }
+
+  await c.env.DB.prepare(
+    "UPDATE webauthn_credentials SET counter = ?, backed_up = ?, last_used_at = ? WHERE id = ?",
+  )
+    .bind(verified.newCounter, verified.backedUp ? 1 : 0, new Date().toISOString(), storedCred.id)
+    .run();
+
+  if (!verified.userVerified) {
+    const methods: string[] = [];
+    if (user.password_hash) methods.push("password");
+    const unusedRc = await countUnusedRecoveryCodes(c.env.DB, user.id);
+    if (user.totp_enabled === 1 || unusedRc > 0) methods.push("totp");
+    if (methods.length === 0) {
+      return c.json(
+        { error: "Passkey did not verify user presence/PIN and no step-up method is enrolled." },
+        403,
+      );
+    }
+    const stepUpToken = randomToken(32);
+    const stepUpHash = await sha256Hex(stepUpToken);
+    const stepCoord = await getChallengeCoordinator(c.env, stepUpHash);
+    await stepCoord.storeChallenge(
+      stepUpHash,
+      JSON.stringify({
+        type: "stepup",
+        userId: user.id,
+        credentialId: storedCred.id,
+        authorizeQuery: body.authorizeQuery ?? "",
+        returnTo: sanitizeOptionalReturnTo(body.returnTo) ?? "",
+        methods,
+      }),
+      STEPUP_TTL_MS,
+    );
+    return c.json({ stepUpRequired: true, stepUpToken, methods });
+  }
+
+  await issueSsoSession(c, user, ["hwk", "user"]);
+  await writeAuditLog(c.env.DB, {
+    eventType: "auth.passkey_login",
+    userId: user.id,
+    actor: user.email,
+    ipAddress: ip,
+    metadata: { credentialId: storedCred.id },
+  });
+  return c.json({ ok: true, redirectTo: buildPostAuthRedirect(body.authorizeQuery, body.returnTo) });
+});
+
+app.post("/api/auth/stepup/verify", async (c) => {
+  const ip = getClientIp(c);
+  const ipRl = await getIpCoordinator(c.env, ip).checkRateLimit("stepup_ver", 20, 60_000);
+  if (!ipRl.allowed) {
+    return c.json({ error: "Rate limit exceeded." }, 429, {
+      "Retry-After": String(ipRl.retryAfterSeconds),
+    });
+  }
+  const body = await readJsonBody<{
+    stepUpToken?: string;
+    method?: string;
+    value?: string;
+    password?: string;
+    code?: string;
+    authorizeQuery?: string;
+    returnTo?: string;
+  }>(c);
+  if (!body?.stepUpToken) {
+    return c.json({ error: "Missing step-up token." }, 400);
+  }
+  const stepUpHash = await sha256Hex(body.stepUpToken);
+  const stepCoord = await getChallengeCoordinator(c.env, stepUpHash);
+  const rawState = await stepCoord.consumeChallenge(stepUpHash);
+  if (!rawState) {
+    return c.json({ error: "Step-up session expired or already used." }, 400);
+  }
+  const state = JSON.parse(rawState) as {
+    type: string;
+    userId: string;
+    authorizeQuery?: string;
+    returnTo?: string;
+    methods: string[];
+  };
+  if (state.type !== "stepup") {
+    return c.json({ error: "Invalid step-up state." }, 400);
+  }
+  const userRl = await getUserCoordinator(c.env, state.userId).checkRateLimit(
+    "stepup_user",
+    5,
+    300_000,
+  );
+  if (!userRl.allowed) {
+    return c.json({ error: "Too many failed verification attempts." }, 429, {
+      "Retry-After": String(userRl.retryAfterSeconds),
+    });
+  }
+  const user = await findUserById(c.env.DB, state.userId);
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Account is inactive." }, 401);
+  }
+
+  const passwordInput =
+    body.password ?? (body.method === "password" ? body.value : undefined) ?? "";
+  const codeInput =
+    body.code ?? (body.method === "totp" ? body.value : undefined) ?? "";
+
+  let amr: string[] | null = null;
+  if (passwordInput && user.password_hash) {
+    if (await verifyPassword(passwordInput, user.password_hash)) {
+      amr = ["hwk", "pwd"];
+    }
+  } else if (codeInput) {
+    const res = await verifyTotpOrRecovery(c.env, user, codeInput);
+    if (res.ok && res.amrFactor) {
+      amr = ["hwk", res.amrFactor];
+    }
+  }
+
+  if (!amr) {
+    return c.json({ error: "Step-up verification failed." }, 401);
+  }
+
+  await issueSsoSession(c, user, amr);
+  await writeAuditLog(c.env.DB, {
+    eventType: "auth.passkey_stepup_login",
+    userId: user.id,
+    actor: user.email,
+    ipAddress: ip,
+    metadata: { amr },
+  });
+  return c.json({
+    ok: true,
+    redirectTo: buildPostAuthRedirect(
+      state.authorizeQuery || body.authorizeQuery,
+      state.returnTo || body.returnTo,
+    ),
+  });
+});
+
+app.post("/api/auth/u2f/options", async (c) => {
+  const ip = getClientIp(c);
+  const rl = await getIpCoordinator(c.env, ip).checkRateLimit("u2f_opt", 30, 60_000);
+  if (!rl.allowed) {
+    return c.json({ error: "Rate limit exceeded." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
+  const body = await readJsonBody<{ identifier?: string }>(c);
+  const identifier = body?.identifier?.trim() ?? "";
+  if (!identifier) {
+    return c.json({ error: "Email or username is required." }, 400);
+  }
+
+  const user = await findUserByIdentifier(c.env.DB, identifier);
+  let creds = user ? await listUserCredentials(c.env.DB, user.id) : [];
+  let requiresPassword = true;
+  if (user) {
+    requiresPassword = Boolean(user.password_hash);
+  } else {
+    // Timing-safe fake lookup response to avoid user enumeration
+    await sha256Hex(`${identifier}:u2f-dummy`);
+    creds = [];
+  }
+
+  const options = await createU2fAuthOptions(c.env.RP_ID, creds);
+  const challengeId = randomToken(24);
+  const coord = await getChallengeCoordinator(c.env, challengeId);
+  await coord.storeChallenge(
+    challengeId,
+    JSON.stringify({
+      type: "u2f_auth",
+      challenge: options.challenge,
+      userId: user?.id ?? null,
+    }),
+    CHALLENGE_TTL_MS,
+  );
+  return c.json({ options, challengeId, requiresPassword });
+});
+
+app.post("/api/auth/u2f/verify", async (c) => {
+  const ip = getClientIp(c);
+  const rl = await getIpCoordinator(c.env, ip).checkRateLimit("u2f_ver", 30, 60_000);
+  if (!rl.allowed) {
+    return c.json({ error: "Rate limit exceeded." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
+  const body = await readJsonBody<{
+    identifier?: string;
+    password?: string;
+    challengeId?: string;
+    credential?: Parameters<typeof verifyWebAuthnAssertion>[0]["response"];
+    authorizeQuery?: string;
+    returnTo?: string;
+  }>(c);
+  if (!body?.identifier || !body.challengeId || !body.credential?.id) {
+    return c.json({ error: "Invalid security key verification payload." }, 400);
+  }
+
+  const coord = await getChallengeCoordinator(c.env, body.challengeId);
+  const rawChallenge = await coord.consumeChallenge(body.challengeId);
+  if (!rawChallenge) {
+    return c.json({ error: "Challenge expired or already used." }, 400);
+  }
+  const parsed = JSON.parse(rawChallenge) as {
+    type: string;
+    challenge: string;
+    userId: string | null;
+  };
+  if (parsed.type !== "u2f_auth" || !parsed.userId) {
+    return c.json({ error: "Invalid credentials." }, 401);
+  }
+
+  const userRl = await getUserCoordinator(c.env, parsed.userId).checkRateLimit(
+    "u2f_user",
+    10,
+    300_000,
+  );
+  if (!userRl.allowed) {
+    return c.json({ error: "Too many attempts. Please wait." }, 429, {
+      "Retry-After": String(userRl.retryAfterSeconds),
+    });
+  }
+
+  const user = await findUserById(c.env.DB, parsed.userId);
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Invalid credentials." }, 401);
+  }
+
+  let passwordVerified = false;
+  if (user.password_hash) {
+    if (!body.password || !(await verifyPassword(body.password, user.password_hash))) {
+      return c.json({ error: "Invalid credentials." }, 401);
+    }
+    passwordVerified = true;
+  }
+
+  const storedCred = await findCredentialById(c.env.DB, body.credential.id);
+  if (!storedCred || storedCred.user_id !== user.id) {
+    return c.json({ error: "Invalid credentials." }, 401);
+  }
+
+  let verified;
+  try {
+    verified = await verifyWebAuthnAssertion({
+      response: body.credential,
+      expectedChallenge: parsed.challenge,
+      expectedOrigin: getExpectedOrigin(c.env),
+      expectedRpId: c.env.RP_ID,
+      storedCredential: storedCred,
+      requireUserVerification: !passwordVerified,
+    });
+  } catch {
+    return c.json({ error: "Security key verification failed." }, 401);
+  }
+  if (!verified.verified) {
+    return c.json({ error: "Security key verification failed." }, 401);
+  }
+
+  await c.env.DB.prepare(
+    "UPDATE webauthn_credentials SET counter = ?, backed_up = ?, last_used_at = ? WHERE id = ?",
+  )
+    .bind(verified.newCounter, verified.backedUp ? 1 : 0, new Date().toISOString(), storedCred.id)
+    .run();
+
+  const amr = passwordVerified ? ["pwd", "hwk"] : ["hwk", "user"];
+  await issueSsoSession(c, user, amr);
+  await writeAuditLog(c.env.DB, {
+    eventType: "auth.u2f_login",
+    userId: user.id,
+    actor: user.email,
+    ipAddress: ip,
+    metadata: { credentialId: storedCred.id, amr },
+  });
+  return c.json({ ok: true, redirectTo: buildPostAuthRedirect(body.authorizeQuery, body.returnTo) });
+});
+
+app.post("/api/auth/totp/verify", async (c) => {
+  const ip = getClientIp(c);
+  const ipRl = await getIpCoordinator(c.env, ip).checkRateLimit("totp_ver", 30, 60_000);
+  if (!ipRl.allowed) {
+    return c.json({ error: "Rate limit exceeded." }, 429, {
+      "Retry-After": String(ipRl.retryAfterSeconds),
+    });
+  }
+  const body = await readJsonBody<{
+    identifier?: string;
+    password?: string;
+    code?: string;
+    authorizeQuery?: string;
+    returnTo?: string;
+  }>(c);
+  const identifier = body?.identifier?.trim() ?? "";
+  const password = body?.password ?? "";
+  const code = body?.code?.trim() ?? "";
+  if (!identifier || !password || !code) {
+    return c.json({ error: "Identifier, password, and verification code are required." }, 400);
+  }
+
+  const userRl = await getUserCoordinator(c.env, identifier).checkRateLimit(
+    "totp_user",
+    5,
+    300_000,
+  );
+  if (!userRl.allowed) {
+    return c.json({ error: "Too many failed attempts. Please wait 5 minutes." }, 429, {
+      "Retry-After": String(userRl.retryAfterSeconds),
+    });
+  }
+
+  const user = await findUserByIdentifier(c.env.DB, identifier);
+  if (!user || !user.password_hash) {
+    // Timing equalization dummy hash check
+    await hashPassword("dummy-password-for-timing-equalization");
+    return c.json({ error: "Invalid credentials." }, 401);
+  }
+  const userIdRl = await getUserCoordinator(c.env, user.id).checkRateLimit(
+    "totp_user_id",
+    5,
+    300_000,
+  );
+  if (!userIdRl.allowed) {
+    return c.json({ error: "Too many failed attempts. Please wait 5 minutes." }, 429, {
+      "Retry-After": String(userIdRl.retryAfterSeconds),
+    });
+  }
+  const passwordOk = await verifyPassword(password, user.password_hash);
+  if (!passwordOk) {
+    return c.json({ error: "Invalid credentials." }, 401);
+  }
+
+  const totpRes = await verifyTotpOrRecovery(c.env, user, code);
+  if (!totpRes.ok || !totpRes.amrFactor) {
+    await writeAuditLog(c.env.DB, {
+      eventType: "auth.totp_failed",
+      userId: user.id,
+      actor: user.email,
+      ipAddress: ip,
+    });
+    return c.json({ error: "Invalid verification code." }, 401);
+  }
+
+  const amr = ["pwd", totpRes.amrFactor];
+  await issueSsoSession(c, user, amr);
+  await writeAuditLog(c.env.DB, {
+    eventType: "auth.totp_login",
+    userId: user.id,
+    actor: user.email,
+    ipAddress: ip,
+    metadata: { amr },
+  });
+  return c.json({ ok: true, redirectTo: buildPostAuthRedirect(body?.authorizeQuery, body?.returnTo) });
+});
+
+app.post("/api/auth/otc/verify", async (c) => {
+  const ip = getClientIp(c);
+  const ipRl = await getIpCoordinator(c.env, ip).checkRateLimit("otc_ver_ip", 10, 300_000);
+  if (!ipRl.allowed) {
+    return c.json({ error: "Too many one-time code attempts. Please wait 5 minutes." }, 429, {
+      "Retry-After": String(ipRl.retryAfterSeconds),
+    });
+  }
+  const body = await readJsonBody<{
+    code?: string;
+    authorizeQuery?: string;
+    returnTo?: string;
+  }>(c);
+  const rawCode = body?.code?.trim() ?? "";
+  const normCode = normalizeOneTimeCode(rawCode);
+  if (!isValidNormalizedOneTimeCode(normCode)) {
+    return c.json({ error: "Enter a valid 12-character one-time code (XXXX-XXXX-XXXX)." }, 400);
+  }
+
+  const codeHash = await sha256Hex(normCode);
+  const row = await findOneTimeCodeByHash(c.env.DB, codeHash);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  if (row) {
+    const userRl = await getUserCoordinator(c.env, row.user_id).checkRateLimit(
+      "otc_ver_user",
+      10,
+      300_000,
+    );
+    if (!userRl.allowed) {
+      return c.json({ error: "Too many one-time code attempts. Please wait 5 minutes." }, 429, {
+        "Retry-After": String(userRl.retryAfterSeconds),
+      });
+    }
+  }
+  if (!row || row.used_at || row.revoked_at || row.expires_at <= nowSeconds) {
+    return c.json({ error: "Invalid, expired, or already-used one-time code." }, 401);
+  }
+
+  const user = await findUserById(c.env.DB, row.user_id);
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Invalid, expired, or already-used one-time code." }, 401);
+  }
+
+  const sessionId = randomId();
+  const consumed = await consumeOneTimeCode(c.env.DB, {
+    id: row.id,
+    sessionId,
+    ipAddress: ip,
+    userAgent: c.req.header("user-agent") ?? null,
+    nowSeconds,
+  });
+  if (!consumed) {
+    return c.json({ error: "Invalid, expired, or already-used one-time code." }, 401);
+  }
+
+  const rawSessionToken = randomToken(32);
+  const sessionTokenHash = await sha256Hex(rawSessionToken);
+  const sessionExpiresAt = nowSeconds + row.session_ttl_seconds;
+  await createSession(c.env.DB, {
+    id: sessionId,
+    tokenHash: sessionTokenHash,
+    userId: user.id,
+    purpose: "sso",
+    amr: ["otc"],
+    authTime: nowSeconds,
+    expiresAt: sessionExpiresAt,
+    ipAddress: ip,
+    userAgent: c.req.header("user-agent") ?? null,
+  });
+  setSessionCookie(c, COOKIE_SSO, rawSessionToken, row.session_ttl_seconds);
+
+  await writeAuditLog(c.env.DB, {
+    eventType: "auth.otc_login",
+    userId: user.id,
+    actor: user.email,
+    ipAddress: ip,
+    metadata: {
+      otcId: row.id,
+      codePrefix: row.code_prefix,
+      label: row.label,
+      sessionId,
+      sessionTtlSeconds: row.session_ttl_seconds,
+      sessionExpiresAt,
+    },
+  });
+
+  let redirectTo = "/";
+  if (typeof body?.authorizeQuery === "string") {
+    const cleaned = body.authorizeQuery.trim().replace(/^\?+/, "");
+    if (cleaned) {
+      const params = new URLSearchParams(cleaned);
+      if (params.get("client_id") && params.get("redirect_uri")) {
+        redirectTo = `/oauth2/authorize?${cleaned}`;
+      }
+    }
+  }
+  if (redirectTo === "/") {
+    const safeReturn = sanitizeOptionalReturnTo(body?.returnTo);
+    if (
+      safeReturn &&
+      !safeReturn.startsWith("/account") &&
+      !safeReturn.startsWith("/enroll") &&
+      !safeReturn.startsWith("/device")
+    ) {
+      redirectTo = safeInternalRedirect(safeReturn);
+    }
+  }
+  return c.json({ ok: true, redirectTo });
+});
+
+// ---- Account & Enrollment APIs ----
+
+app.post("/api/account/password", async (c) => {
+  const ctx = await getAccountSession(c);
+  if (!ctx) return c.json({ error: "Authentication required." }, 401);
+  const pwRl = await getUserCoordinator(c.env, ctx.user.id).checkRateLimit(
+    "pw_change",
+    10,
+    300_000,
+  );
+  if (!pwRl.allowed) {
+    return c.json({ error: "Too many password change attempts. Please wait." }, 429, {
+      "Retry-After": String(pwRl.retryAfterSeconds),
+    });
+  }
+  const body = await readJsonBody<{ newPassword?: string; currentPassword?: string }>(c);
+  const newPassword = body?.newPassword ?? "";
+  if (newPassword.length < 12 || newPassword.length > 1024) {
+    return c.json({ error: "Password must be at least 12 characters." }, 400);
+  }
+  if (ctx.user.password_hash) {
+    if (!body?.currentPassword || !(await verifyPassword(body.currentPassword, ctx.user.password_hash))) {
+      return c.json({ error: "Current password is incorrect." }, 403);
+    }
+  }
+  const passwordHash = await hashPassword(newPassword);
+  await c.env.DB.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+    .bind(passwordHash, new Date().toISOString(), ctx.user.id)
+    .run();
+  await writeAuditLog(c.env.DB, {
+    eventType: "account.password_updated",
+    userId: ctx.user.id,
+    actor: ctx.user.email,
+    ipAddress: getClientIp(c),
+  });
+  return c.json({ ok: true });
+});
+
+app.post("/api/account/webauthn/register/options", async (c) => {
+  const ctx = await getAccountSession(c);
+  if (!ctx) return c.json({ error: "Authentication required." }, 401);
+  const body = await readJsonBody<{ kind?: string; name?: string }>(c);
+  const kind: CredentialKind | null =
+    body?.kind === "passkey" || body?.kind === "u2f" ? body.kind : null;
+  const name = body?.name?.trim() ?? "";
+  if (!kind || name.length < 1 || name.length > 80) {
+    return c.json({ error: "Valid credential kind ('passkey' or 'u2f') and name are required." }, 400);
+  }
+  const existing = await listUserCredentials(c.env.DB, ctx.user.id);
+  const options = await createCredentialRegistrationOptions({
+    rpName: c.env.RP_NAME,
+    rpId: c.env.RP_ID,
+    userId: ctx.user.id,
+    userName: ctx.user.email,
+    userDisplayName: ctx.user.display_name,
+    kind,
+    existingCredentials: existing,
+  });
+  const challengeId = randomToken(24);
+  const coord = await getChallengeCoordinator(c.env, challengeId);
+  await coord.storeChallenge(
+    challengeId,
+    JSON.stringify({
+      type: "webauthn_reg",
+      userId: ctx.user.id,
+      kind,
+      name,
+      challenge: options.challenge,
+    }),
+    CHALLENGE_TTL_MS,
+  );
+  return c.json({ options, challengeId });
+});
+
+app.post("/api/account/webauthn/register/verify", async (c) => {
+  const ctx = await getAccountSession(c);
+  if (!ctx) return c.json({ error: "Authentication required." }, 401);
+  const body = await readJsonBody<{
+    challengeId?: string;
+    kind?: string;
+    name?: string;
+    credential?: Parameters<typeof verifyWebAuthnRegistration>[0]["response"];
+  }>(c);
+  if (!body?.challengeId || !body.credential) {
+    return c.json({ error: "Invalid registration payload." }, 400);
+  }
+  const coord = await getChallengeCoordinator(c.env, body.challengeId);
+  const rawChallenge = await coord.consumeChallenge(body.challengeId);
+  if (!rawChallenge) {
+    return c.json({ error: "Registration challenge expired or already used." }, 400);
+  }
+  const state = JSON.parse(rawChallenge) as {
+    type: string;
+    userId: string;
+    kind: CredentialKind;
+    name: string;
+    challenge: string;
+  };
+  if (state.type !== "webauthn_reg" || state.userId !== ctx.user.id) {
+    return c.json({ error: "Challenge mismatch." }, 403);
+  }
+
+  let verified;
+  try {
+    verified = await verifyWebAuthnRegistration({
+      response: body.credential,
+      expectedChallenge: state.challenge,
+      expectedOrigin: getExpectedOrigin(c.env),
+      expectedRpId: c.env.RP_ID,
+      kind: state.kind,
+    });
+  } catch {
+    return c.json({ error: "Credential attestation verification failed." }, 400);
+  }
+  if (!verified.verified) {
+    return c.json({ error: "Credential verification failed." }, 400);
+  }
+
+  const existing = await findCredentialById(c.env.DB, verified.credentialId);
+  if (existing) {
+    return c.json({ error: "This credential is already registered." }, 409);
+  }
+
+  const createdAt = new Date().toISOString();
+  await c.env.DB.prepare(
+    `INSERT INTO webauthn_credentials (id, user_id, kind, name, public_key, counter, transports_json, device_type, backed_up, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  )
+    .bind(
+      verified.credentialId,
+      ctx.user.id,
+      state.kind,
+      state.name,
+      verified.publicKeyBase64Url,
+      verified.counter,
+      JSON.stringify(verified.transports),
+      verified.deviceType,
+      verified.backedUp ? 1 : 0,
+      createdAt,
+    )
+    .run();
+
+  await writeAuditLog(c.env.DB, {
+    eventType: "account.webauthn_registered",
+    userId: ctx.user.id,
+    actor: ctx.user.email,
+    ipAddress: getClientIp(c),
+    metadata: { credentialId: verified.credentialId, kind: state.kind, name: state.name },
+  });
+
+  return c.json({
+    ok: true,
+    credential: {
+      id: verified.credentialId,
+      kind: state.kind,
+      name: state.name,
+      createdAt,
+      lastUsedAt: null,
+    },
+  });
+});
+
+app.post("/api/account/totp/begin", async (c) => {
+  const ctx = await getAccountSession(c);
+  if (!ctx) return c.json({ error: "Authentication required." }, 401);
+
+  const secretBytes = generateTotpSecret(20);
+  const secretBase32 = base32Encode(secretBytes);
+  const encrypted = await encryptSecret(secretBase32, c.env.SSO_ENCRYPTION_KEY);
+
+  // Store pending encrypted secret in user's DO shard so existing active TOTP is untouched until confirmed
+  const userCoord = getUserCoordinator(c.env, ctx.user.id);
+  await userCoord.storeChallenge(
+    `totp_pending:${ctx.user.id}`,
+    JSON.stringify({ secretEnc: encrypted }),
+    TOTP_PENDING_TTL_MS,
+  );
+
+  const otpauthUri = buildOtpauthUri({
+    issuer: c.env.RP_NAME,
+    accountName: ctx.user.email,
+    secretBase32,
+    digits: 6,
+    period: 30,
+    algorithm: "SHA1",
+  });
+  const qrSvg = renderQrSvg(otpauthUri);
+  return c.json({ secretBase32, otpauthUri, qrSvg });
+});
+
+app.post("/api/account/totp/confirm", async (c) => {
+  const ctx = await getAccountSession(c);
+  if (!ctx) return c.json({ error: "Authentication required." }, 401);
+  const body = await readJsonBody<{ code?: string }>(c);
+  const code = body?.code?.trim() ?? "";
+  if (!/^\d{6}$/.test(code.replace(/\s+/g, ""))) {
+    return c.json({ error: "Enter a valid 6-digit authenticator code." }, 400);
+  }
+
+  const userCoord = getUserCoordinator(c.env, ctx.user.id);
+  const rl = await userCoord.checkRateLimit("totp_confirm", 10, 600_000);
+  if (!rl.allowed) {
+    return c.json({ error: "Too many attempts. Restart TOTP setup." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
+
+  const pendingRaw = await userCoord.consumeChallenge(`totp_pending:${ctx.user.id}`);
+  if (!pendingRaw) {
+    return c.json({ error: "No pending TOTP setup found or it expired." }, 400);
+  }
+  const { secretEnc } = JSON.parse(pendingRaw) as { secretEnc: string };
+  const secretBase32 = await decryptSecret(secretEnc, c.env.SSO_ENCRYPTION_KEY);
+  const verifyRes = await verifyTotpCode(base32Decode(secretBase32), code, Date.now(), 1, 30, 6);
+  if (!verifyRes.valid || verifyRes.matchedStep === null) {
+    // Allow retry until rate limit or expiry
+    await userCoord.storeChallenge(
+      `totp_pending:${ctx.user.id}`,
+      pendingRaw,
+      TOTP_PENDING_TTL_MS,
+    );
+    return c.json({ error: "Verification code did not match. Try again." }, 400);
+  }
+
+  await c.env.DB.prepare(
+    "UPDATE users SET totp_secret_enc = ?, totp_enabled = 1, totp_last_step = ?, updated_at = ? WHERE id = ?",
+  )
+    .bind(secretEnc, verifyRes.matchedStep, new Date().toISOString(), ctx.user.id)
+    .run();
+  await userCoord.checkAndRecordTotpStep(ctx.user.id, verifyRes.matchedStep);
+
+  const recoveryCodes = generateRecoveryCodes(8);
+  const hashes = await Promise.all(
+    recoveryCodes.map((rc) => sha256Hex(normalizeRecoveryCode(rc))),
+  );
+  await replaceRecoveryCodes(c.env.DB, ctx.user.id, hashes);
+
+  await writeAuditLog(c.env.DB, {
+    eventType: "account.totp_enabled",
+    userId: ctx.user.id,
+    actor: ctx.user.email,
+    ipAddress: getClientIp(c),
+  });
+
+  return c.json({ ok: true, recoveryCodes });
+});
+
+app.post("/api/account/credentials/delete", async (c) => {
+  const ctx = await getAccountSession(c);
+  if (!ctx) return c.json({ error: "Authentication required." }, 401);
+  const body = await readJsonBody<{ credentialId?: string }>(c);
+  const credentialId = body?.credentialId?.trim() ?? "";
+  if (!credentialId) {
+    return c.json({ error: "credentialId is required." }, 400);
+  }
+  const allCreds = await listUserCredentials(c.env.DB, ctx.user.id);
+  const target = allCreds.find((cred) => cred.id === credentialId);
+  if (!target) {
+    return c.json({ error: "Credential not found." }, 404);
+  }
+  const remainingWebAuthn = allCreds.length - 1;
+  const hasTotp = ctx.user.totp_enabled === 1;
+  if (remainingWebAuthn === 0 && !hasTotp) {
+    return c.json(
+      { error: "Cannot remove your last active MFA factor. Enroll another key or TOTP first." },
+      400,
+    );
+  }
+  await c.env.DB.prepare("DELETE FROM webauthn_credentials WHERE id = ? AND user_id = ?")
+    .bind(credentialId, ctx.user.id)
+    .run();
+  await writeAuditLog(c.env.DB, {
+    eventType: "account.webauthn_deleted",
+    userId: ctx.user.id,
+    actor: ctx.user.email,
+    ipAddress: getClientIp(c),
+    metadata: { credentialId, kind: target.kind },
+  });
+  return c.json({ ok: true });
+});
+
+// ---- Trusted-Device One-Time Code & Session Management APIs ----
+
+app.get("/api/account/otc", async (c) => {
+  const ctx = await requireTrustedSsoSession(c);
+  if (!ctx) {
+    return c.json({ error: "Trusted SSO session required." }, 403);
+  }
+  const rows = await listUserOneTimeCodes(c.env.DB, ctx.user.id, 20);
+  return c.json({ oneTimeCodes: toOtcSummaries(rows) });
+});
+
+app.post("/api/account/otc/create", async (c) => {
+  const ctx = await requireTrustedSsoSession(c);
+  if (!ctx) {
+    return c.json({ error: "Trusted SSO session required." }, 403);
+  }
+  const rl = await getUserCoordinator(c.env, ctx.user.id).checkRateLimit("otc_create", 20, 300_000);
+  if (!rl.allowed) {
+    return c.json({ error: "Too many one-time code requests. Please wait a few minutes." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
+  const body = await readJsonBody<{
+    label?: string;
+    codeTtlSeconds?: number;
+    sessionTtlSeconds?: number;
+  }>(c);
+  const label = typeof body?.label === "string" ? body.label.trim().slice(0, 64) : "";
+  const codeTtlSeconds = clampOtcCodeTtl(body?.codeTtlSeconds);
+  const sessionTtlSeconds = clampOtcSessionTtl(body?.sessionTtlSeconds);
+  const code = generateOneTimeCode();
+  const normalized = normalizeOneTimeCode(code);
+  const codeHash = await sha256Hex(normalized);
+  const codePrefix = normalized.slice(0, 4);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const expiresAt = nowSeconds + codeTtlSeconds;
+
+  const created = await createOneTimeCode(c.env.DB, {
+    codeHash,
+    codePrefix,
+    userId: ctx.user.id,
+    label,
+    codeTtlSeconds,
+    sessionTtlSeconds,
+    expiresAt,
+    createdBySessionId: ctx.session.id,
+    createdByIp: getClientIp(c),
+  });
+
+  const origin = getExpectedOrigin(c.env);
+  const quickLoginUrl = `${origin}/login?tab=otc#otc=${encodeURIComponent(code)}`;
+  const qrSvg = renderQrSvg(quickLoginUrl);
+
+  await writeAuditLog(c.env.DB, {
+    eventType: "account.otc_created",
+    userId: ctx.user.id,
+    actor: ctx.user.email,
+    ipAddress: getClientIp(c),
+    metadata: {
+      otcId: created.id,
+      codePrefix,
+      label,
+      codeTtlSeconds,
+      sessionTtlSeconds,
+      expiresAt,
+    },
+  });
+
+  return c.json({
+    ok: true,
+    otc: {
+      id: created.id,
+      code,
+      codePrefix,
+      label,
+      codeTtlSeconds,
+      sessionTtlSeconds,
+      expiresAt,
+      quickLoginUrl,
+      qrSvg,
+      createdAt: created.createdAt,
+    },
+  });
+});
+
+app.post("/api/account/otc/revoke", async (c) => {
+  const ctx = await requireTrustedSsoSession(c);
+  if (!ctx) {
+    return c.json({ error: "Trusted SSO session required." }, 403);
+  }
+  const body = await readJsonBody<{ otcId?: string }>(c);
+  const otcId = body?.otcId?.trim() ?? "";
+  if (!otcId) {
+    return c.json({ error: "otcId is required." }, 400);
+  }
+  const result = await revokeOneTimeCode(c.env.DB, { id: otcId, userId: ctx.user.id });
+  if (!result.ok) {
+    return c.json({ error: "One-time code not found." }, 404);
+  }
+  await writeAuditLog(c.env.DB, {
+    eventType: "account.otc_revoked",
+    userId: ctx.user.id,
+    actor: ctx.user.email,
+    ipAddress: getClientIp(c),
+    metadata: { otcId, deletedSession: result.deletedSession },
+  });
+  return c.json({ ok: true, deletedSession: result.deletedSession });
+});
+
+app.post("/api/account/sessions/revoke", async (c) => {
+  const ctx = await requireTrustedSsoSession(c);
+  if (!ctx) {
+    return c.json({ error: "Trusted SSO session required." }, 403);
+  }
+  const body = await readJsonBody<{ sessionId?: string }>(c);
+  const sessionId = body?.sessionId?.trim() ?? "";
+  if (!sessionId) {
+    return c.json({ error: "sessionId is required." }, 400);
+  }
+  if (sessionId === ctx.session.id) {
+    return c.json({ error: "Use the Sign out button to end your current session." }, 400);
+  }
+  const deleted = await deleteUserSessionById(c.env.DB, ctx.user.id, sessionId);
+  if (!deleted) {
+    return c.json({ error: "Session not found." }, 404);
+  }
+  await writeAuditLog(c.env.DB, {
+    eventType: "account.session_revoked",
+    userId: ctx.user.id,
+    actor: ctx.user.email,
+    ipAddress: getClientIp(c),
+    metadata: { sessionId },
+  });
+  return c.json({ ok: true });
+});
+
+app.post("/api/account/sessions/revoke-others", async (c) => {
+  const ctx = await requireTrustedSsoSession(c);
+  if (!ctx) {
+    return c.json({ error: "Trusted SSO session required." }, 403);
+  }
+  const revokedCount = await deleteOtherUserSessions(c.env.DB, ctx.user.id, ctx.session.id);
+  await writeAuditLog(c.env.DB, {
+    eventType: "account.other_sessions_revoked",
+    userId: ctx.user.id,
+    actor: ctx.user.email,
+    ipAddress: getClientIp(c),
+    metadata: { revokedCount },
+  });
+  return c.json({ ok: true, revokedCount });
+});
+
+// ---- Admin APIs (Bearer ADMIN_API_TOKEN) ----
+
+app.get("/api/admin/users", async (c) => {
+  const usersRes = await c.env.DB.prepare(
+    "SELECT id, email, username, display_name, password_hash IS NOT NULL AS has_password, totp_enabled, status, created_at, updated_at FROM users ORDER BY created_at ASC",
+  ).all<{
+    id: string;
+    email: string;
+    username: string;
+    display_name: string;
+    has_password: number;
+    totp_enabled: number;
+    status: string;
+    created_at: string;
+    updated_at: string;
+  }>();
+  const users = await Promise.all(
+    usersRes.results.map(async (u) => {
+      const [groups, creds] = await Promise.all([
+        getUserGroups(c.env.DB, u.id),
+        listUserCredentials(c.env.DB, u.id),
+      ]);
+      return {
+        id: u.id,
+        email: u.email,
+        username: u.username,
+        displayName: u.display_name,
+        hasPassword: u.has_password === 1,
+        hasTotp: u.totp_enabled === 1,
+        credentialCount: creds.length,
+        status: u.status,
+        groups,
+        createdAt: u.created_at,
+      };
+    }),
+  );
+  return c.json({ users });
+});
+
+app.post("/api/admin/users", async (c) => {
+  const body = await readJsonBody<{
+    email?: string;
+    username?: string;
+    displayName?: string;
+    groups?: string[];
+  }>(c);
+  const email = body?.email?.trim().toLowerCase() ?? "";
+  const username = body?.username?.trim().toLowerCase() ?? "";
+  const displayName = body?.displayName?.trim() ?? "";
+  if (!email || !email.includes("@") || !username || !displayName) {
+    return c.json({ error: "email, username, and displayName are required." }, 400);
+  }
+  const existing = await c.env.DB.prepare(
+    "SELECT id FROM users WHERE email = ? OR username = ? LIMIT 1",
+  )
+    .bind(email, username)
+    .first<{ id: string }>();
+  const userId = existing?.id ?? randomId();
+  const now = new Date().toISOString();
+  if (!existing) {
+    await c.env.DB.prepare(
+      `INSERT INTO users (id, email, username, display_name, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'active', ?, ?)`,
+    )
+      .bind(userId, email, username, displayName, now, now)
+      .run();
+  }
+  const groups = Array.isArray(body?.groups) ? body.groups : [];
+  for (const g of groups) {
+    if (typeof g === "string" && g.trim()) {
+      await assignUserToGroup(c.env.DB, userId, g.trim());
+    }
+  }
+  await writeAuditLog(c.env.DB, {
+    eventType: existing ? "admin.user_updated" : "admin.user_created",
+    userId,
+    actor: "admin-api",
+    ipAddress: getClientIp(c),
+    metadata: { email, username, groups },
+  });
+  return c.json(
+    {
+      id: userId,
+      email,
+      username,
+      displayName,
+      groups: await getUserGroups(c.env.DB, userId),
+      created: !existing,
+    },
+    existing ? 200 : 201,
+  );
+});
+
+app.get("/api/admin/groups", async (c) => {
+  const res = await c.env.DB.prepare(
+    "SELECT id, name, description, created_at FROM groups ORDER BY name ASC",
+  ).all();
+  return c.json({ groups: res.results });
+});
+
+app.post("/api/admin/groups", async (c) => {
+  const body = await readJsonBody<{ name?: string; description?: string }>(c);
+  const name = body?.name?.trim() ?? "";
+  if (!name) return c.json({ error: "Group name is required." }, 400);
+  const group = await ensureGroup(c.env.DB, name, body?.description?.trim() ?? "");
+  return c.json({ group }, 201);
+});
+
+app.post("/api/admin/users/:id/groups", async (c) => {
+  const userId = c.req.param("id");
+  const user = await findUserById(c.env.DB, userId);
+  if (!user) return c.json({ error: "User not found." }, 404);
+  const body = await readJsonBody<{ groups?: string[] }>(c);
+  if (!Array.isArray(body?.groups)) {
+    return c.json({ error: "groups array is required." }, 400);
+  }
+  await c.env.DB.prepare("DELETE FROM user_groups WHERE user_id = ?").bind(userId).run();
+  for (const name of body.groups) {
+    if (typeof name === "string" && name.trim()) {
+      await assignUserToGroup(c.env.DB, userId, name.trim());
+    }
+  }
+  return c.json({ userId, groups: await getUserGroups(c.env.DB, userId) });
+});
+
+app.post("/api/admin/invites", async (c) => {
+  const body = await readJsonBody<{
+    userId?: string;
+    email?: string;
+    ttlHours?: number;
+  }>(c);
+  let user: UserRow | null = null;
+  if (body?.userId) {
+    user = await findUserById(c.env.DB, body.userId);
+  } else if (body?.email) {
+    user = await findUserByIdentifier(c.env.DB, body.email);
+  }
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Active user not found." }, 404);
+  }
+  const ttlHours = Math.min(Math.max(Number(body?.ttlHours ?? 72), 1), 168);
+  const rawToken = randomToken(32);
+  const tokenHash = await sha256Hex(rawToken);
+  const inviteId = randomId();
+  const expiresAt = Math.floor(Date.now() / 1000) + Math.floor(ttlHours * 3600);
+  await c.env.DB.prepare(
+    `INSERT INTO invite_tokens (id, token_hash, user_id, created_by, expires_at, created_at)
+     VALUES (?, ?, ?, 'admin-api', ?, ?)`,
+  )
+    .bind(inviteId, tokenHash, user.id, expiresAt, new Date().toISOString())
+    .run();
+  const issuer = getExpectedOrigin(c.env);
+  await writeAuditLog(c.env.DB, {
+    eventType: "admin.invite_created",
+    userId: user.id,
+    actor: "admin-api",
+    ipAddress: getClientIp(c),
+    metadata: { inviteId, ttlHours },
+  });
+  return c.json(
+    {
+      inviteId,
+      userId: user.id,
+      email: user.email,
+      enrollUrl: `${issuer}/enroll?token=${encodeURIComponent(rawToken)}`,
+      expiresAt,
+    },
+    201,
+  );
+});
+
+app.get("/api/admin/clients", async (c) => {
+  const res = await c.env.DB.prepare(
+    "SELECT client_id, name, redirect_uris_json, require_pkce, created_at, updated_at FROM oidc_clients ORDER BY client_id ASC",
+  ).all<{
+    client_id: string;
+    name: string;
+    redirect_uris_json: string;
+    require_pkce: number;
+    created_at: string;
+    updated_at: string;
+  }>();
+  return c.json({
+    clients: res.results.map((r) => ({
+      clientId: r.client_id,
+      name: r.name,
+      redirectUris: parseJsonStringArray(r.redirect_uris_json),
+      requirePkce: r.require_pkce === 1,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    })),
+  });
+});
+
+app.post("/api/admin/clients", async (c) => {
+  const body = await readJsonBody<{
+    clientId?: string;
+    name?: string;
+    redirectUris?: string[];
+    clientSecret?: string;
+    requirePkce?: boolean;
+  }>(c);
+  const clientId = body?.clientId?.trim() ?? "";
+  const name = body?.name?.trim() ?? "";
+  const redirectUris = Array.isArray(body?.redirectUris)
+    ? body.redirectUris.filter((u): u is string => typeof u === "string" && u.startsWith("https://"))
+    : [];
+  const clientSecret = body?.clientSecret ?? "";
+  if (!clientId || !name || redirectUris.length === 0 || clientSecret.length < 16) {
+    return c.json(
+      { error: "clientId, name, https redirectUris[], and clientSecret (>=16 chars) are required." },
+      400,
+    );
+  }
+  const secretHash = await sha256Hex(clientSecret);
+  const requirePkce = body?.requirePkce === false ? 0 : 1;
+  const now = new Date().toISOString();
+  const existing = await findOidcClient(c.env.DB, clientId);
+  if (existing) {
+    await c.env.DB.prepare(
+      `UPDATE oidc_clients
+       SET client_secret_hash = ?, name = ?, redirect_uris_json = ?, require_pkce = ?, updated_at = ?
+       WHERE client_id = ?`,
+    )
+      .bind(secretHash, name, JSON.stringify(redirectUris), requirePkce, now, clientId)
+      .run();
+  } else {
+    await c.env.DB.prepare(
+      `INSERT INTO oidc_clients (client_id, client_secret_hash, name, redirect_uris_json, require_pkce, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(clientId, secretHash, name, JSON.stringify(redirectUris), requirePkce, now, now)
+      .run();
+  }
+  await writeAuditLog(c.env.DB, {
+    eventType: existing ? "admin.client_updated" : "admin.client_created",
+    actor: "admin-api",
+    ipAddress: getClientIp(c),
+    metadata: { clientId, redirectUris, requirePkce: requirePkce === 1 },
+  });
+  return c.json(
+    { clientId, name, redirectUris, requirePkce: requirePkce === 1, created: !existing },
+    existing ? 200 : 201,
+  );
+});
+
+// ---- Device Flow & SSH CA APIs ----
+
+async function handleDeviceDecision(c: AppContext, decision: "approved" | "denied") {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  const user = ssoSession ? await findUserById(c.env.DB, ssoSession.user_id) : null;
+  const amr = ssoSession ? parseJsonStringArray(ssoSession.amr_json) : [];
+  if (!ssoSession || !user || user.status !== "active") {
+    return c.json(
+      { error: "Authentication required.", reauthUrl: "/login?return_to=%2Fdevice" },
+      401,
+    );
+  }
+  if (!isTrustedSsoSession(ssoSession)) {
+    return c.json(
+      {
+        error: "Device authorization is disabled on temporary untrusted-device sessions.",
+        reauthUrl: "/login?return_to=%2Fdevice",
+      },
+      403,
+    );
+  }
+  if (!isFreshMfaSession(ssoSession.auth_time, amr)) {
+    return c.json(
+      {
+        error: "Fresh MFA authentication (within 1 hour) is required.",
+        reauthUrl: "/login?return_to=%2Fdevice",
+      },
+      403,
+    );
+  }
+
+  const body = await readJsonBody<{ userCode?: string }>(c);
+  const rawCode = body?.userCode?.trim() ?? "";
+  const normCode = normalizeUserCode(rawCode);
+  if (normCode.length < 6) {
+    return c.json({ error: "Enter a valid device user code." }, 400);
+  }
+
+  const ip = getClientIp(c);
+  const [ipRl, userRl] = await Promise.all([
+    getIpCoordinator(c.env, ip).checkRateLimit("device_lookup", 5, 600_000),
+    getUserCoordinator(c.env, user.id).checkRateLimit("device_lookup", 5, 600_000),
+  ]);
+  if (!ipRl.allowed || !userRl.allowed) {
+    return c.json(
+      { error: "Too many device code attempts. Please wait 10 minutes." },
+      429,
+      { "Retry-After": String(Math.max(ipRl.retryAfterSeconds, userRl.retryAfterSeconds, 60)) },
+    );
+  }
+
+  const row = await findDeviceCodeByUserHash(c.env.DB, await sha256Hex(normCode));
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  if (!row || row.expires_at <= nowSeconds || row.status !== "pending") {
+    return c.json({ error: "Device code is invalid, expired, or already used." }, 404);
+  }
+
+  const updated = await decideDeviceCode(c.env.DB, {
+    id: row.id,
+    decision,
+    userId: user.id,
+    amr,
+    authTime: ssoSession.auth_time,
+    nowSeconds,
+  });
+  if (!updated) {
+    return c.json({ error: "Device code has already been processed." }, 409);
+  }
+
+  await writeAuditLog(c.env.DB, {
+    eventType: decision === "approved" ? "device.approved" : "device.denied",
+    userId: user.id,
+    actor: user.email,
+    ipAddress: ip,
+    metadata: { clientId: row.client_id, scope: row.scope },
+  });
+
+  return c.json({ ok: true, decision, userCode: formatDeviceUserCode(normCode) });
+}
+
+app.post("/api/device/approve", (c) => handleDeviceDecision(c, "approved"));
+app.post("/api/device/deny", (c) => handleDeviceDecision(c, "denied"));
+
+app.get("/api/ssh/ca.pub", (c) => {
+  const pubRaw = decodeBase64Raw(c.env.SSH_CA_ED25519_PUB_RAW_B64);
+  return new Response(formatOpenSshEd25519Pubkey(pubRaw), {
+    status: 200,
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+    },
+  });
+});
+
+app.get("/api/ssh/revoked-serials", async (c) => {
+  const revokedSerials = await listRevokedSshSerials(c.env.DB);
+  return c.json(
+    { revokedSerials, generatedAt: new Date().toISOString() },
+    200,
+    { "Cache-Control": "public, max-age=60" },
+  );
+});
+
+const IDENT_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+
+app.post("/api/ssh/agent/session", async (c) => {
+  const body = await readJsonBody<{
+    routerName?: string;
+    targetUser?: string;
+    clientIp?: string;
+    clientVersion?: string;
+    publicKey?: string;
+  }>(c);
+  const routerName = body?.routerName?.trim() ?? "";
+  const targetUser = body?.targetUser?.trim() ?? "";
+  const clientIp = (body?.clientIp?.trim() ?? "").slice(0, 64);
+  const clientVersion = (body?.clientVersion?.trim() ?? "").slice(0, 128);
+  const publicKey = body?.publicKey?.trim() ?? "";
+
+  if (!IDENT_RE.test(routerName)) {
+    return c.json({ error: "Invalid routerName." }, 400);
+  }
+  if (!IDENT_RE.test(targetUser)) {
+    return c.json({ error: "Invalid targetUser." }, 400);
+  }
+  if (!clientIp) {
+    return c.json({ error: "clientIp is required." }, 400);
+  }
+  try {
+    parseOpenSshEd25519Pubkey(publicKey);
+  } catch (err) {
+    return c.json(
+      { error: err instanceof Error ? err.message : "Invalid ssh-ed25519 public key." },
+      400,
+    );
+  }
+
+  const rl = await getIpCoordinator(c.env, `router:${routerName}`).checkRateLimit(
+    "ssh_agent_session",
+    60,
+    60_000,
+  );
+  if (!rl.allowed) {
+    return c.json({ error: "Rate limit exceeded for router." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
+
+  const ttlMs = SSH_AGENT_SESSION_TTL_SECONDS * 1000;
+  let userCode = "";
+  let pollToken = "";
+  let created = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    userCode = generateDeviceUserCode();
+    const normCode = normalizeUserCode(userCode);
+    pollToken = randomToken(32);
+    const pollTokenHash = await sha256Hex(pollToken);
+    const coord = getSshSessionCoordinator(c.env, normCode);
+    created = await coord.createSshSession({
+      code: normCode,
+      pollTokenHash,
+      routerName,
+      targetUser,
+      clientIp,
+      clientVersion,
+      publicKey,
+      ttlMs,
+    });
+    if (created) break;
+  }
+  if (!created) {
+    return c.json({ error: "Failed to allocate unique SSH approval code." }, 503);
+  }
+
+  const issuer = getExpectedOrigin(c.env);
+  return c.json(
+    {
+      code: userCode,
+      url: `${issuer}/ssh/${userCode}`,
+      pollToken,
+      expiresIn: SSH_AGENT_SESSION_TTL_SECONDS,
+    },
+    201,
+    { "Cache-Control": "no-store" },
+  );
+});
+
+app.post("/api/ssh/agent/wait", async (c) => {
+  const body = await readJsonBody<{
+    code?: string;
+    pollToken?: string;
+    waitMs?: number;
+  }>(c);
+  const normCode = normalizeUserCode(body?.code?.trim() ?? "");
+  const pollToken = body?.pollToken?.trim() ?? "";
+  if (normCode.length < 6 || !pollToken) {
+    return c.json({ error: "Valid code and pollToken are required." }, 400);
+  }
+  const waitMs =
+    typeof body?.waitMs === "number" && Number.isFinite(body.waitMs)
+      ? Math.min(Math.max(Math.floor(body.waitMs), 0), 20_000)
+      : 20_000;
+
+  const coord = getSshSessionCoordinator(c.env, normCode);
+  const result = await coord.waitSshSession(normCode, await sha256Hex(pollToken), waitMs);
+  if (result.status === "unauthorized") {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  if (result.status === "not_found") {
+    return c.json({ error: "SSH session not found or already consumed." }, 404);
+  }
+  if (result.status === "approved") {
+    try {
+      const parsed = JSON.parse(result.resultJson ?? "{}") as Record<string, unknown>;
+      return c.json({ status: "approved", ...parsed }, 200, { "Cache-Control": "no-store" });
+    } catch {
+      return c.json({ error: "Corrupt SSH session payload." }, 500);
+    }
+  }
+  return c.json({ status: result.status }, 200, { "Cache-Control": "no-store" });
+});
+
+async function renderSshApproveRoute(c: AppContext, rawCode: string): Promise<Response> {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  const user = ssoSession ? await findUserById(c.env.DB, ssoSession.user_id) : null;
+  const amr = ssoSession ? parseJsonStringArray(ssoSession.amr_json) : [];
+  const freshMfa = Boolean(
+    ssoSession &&
+      isTrustedSsoSession(ssoSession) &&
+      user &&
+      user.status === "active" &&
+      isFreshMfaSession(ssoSession.auth_time, amr),
+  );
+  if (!freshMfa || !user) {
+    const targetPath = rawCode ? `/ssh/${encodeURIComponent(rawCode)}` : "/ssh";
+    return c.redirect(`/login?return_to=${encodeURIComponent(targetPath)}`, 302);
+  }
+
+  const csrfToken = ensureCsrfCookie(c);
+  const groups = await getUserGroups(c.env.DB, user.id);
+
+  if (!rawCode) {
+    return htmlResponse(
+      c,
+      200,
+      renderSshApprovePage({
+        userEmail: user.email,
+        displayName: user.display_name,
+        groups,
+        csrfToken,
+      }),
+    );
+  }
+
+  const ip = getClientIp(c);
+  const [ipRl, userRl] = await Promise.all([
+    getIpCoordinator(c.env, ip).checkRateLimit("ssh_lookup", 10, 600_000),
+    getUserCoordinator(c.env, user.id).checkRateLimit("ssh_lookup", 10, 600_000),
+  ]);
+  if (!ipRl.allowed || !userRl.allowed) {
+    return htmlResponse(
+      c,
+      429,
+      renderSshApprovePage({
+        userEmail: user.email,
+        displayName: user.display_name,
+        groups,
+        csrfToken,
+        userCode: formatDeviceUserCode(rawCode),
+        error: "Too many SSH code lookups. Please wait 10 minutes before trying again.",
+      }),
+    );
+  }
+
+  const normCode = normalizeUserCode(rawCode);
+  const sess = await getSshSessionCoordinator(c.env, normCode).getSshSession(normCode);
+  if (!sess || sess.status !== "pending") {
+    return htmlResponse(
+      c,
+      400,
+      renderSshApprovePage({
+        userEmail: user.email,
+        displayName: user.display_name,
+        groups,
+        csrfToken,
+        userCode: formatDeviceUserCode(rawCode),
+        error: "SSH login code is invalid, expired, or has already been used.",
+      }),
+    );
+  }
+
+  return htmlResponse(
+    c,
+    200,
+    renderSshApprovePage({
+      userEmail: user.email,
+      displayName: user.display_name,
+      groups,
+      csrfToken,
+      userCode: formatDeviceUserCode(sess.code),
+      routerName: sess.routerName,
+      targetUser: sess.targetUser,
+      sshClientIp: sess.clientIp,
+      browserIp: ip,
+      expiresAt: sess.expiresAt,
+    }),
+  );
+}
+
+app.get("/ssh", (c) => renderSshApproveRoute(c, c.req.query("code")?.trim() ?? ""));
+app.get("/ssh/:code", (c) => renderSshApproveRoute(c, c.req.param("code").trim()));
+
+async function handleSshWebDecision(c: AppContext, decision: "approved" | "denied") {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  const user = ssoSession ? await findUserById(c.env.DB, ssoSession.user_id) : null;
+  const amr = ssoSession ? parseJsonStringArray(ssoSession.amr_json) : [];
+  if (!ssoSession || !user || user.status !== "active") {
+    return c.json(
+      { error: "Authentication required.", reauthUrl: "/login?return_to=%2Fssh" },
+      401,
+    );
+  }
+  if (!isTrustedSsoSession(ssoSession)) {
+    return c.json(
+      {
+        error: "SSH approval is disabled on temporary untrusted-device sessions.",
+        reauthUrl: "/login?return_to=%2Fssh",
+      },
+      403,
+    );
+  }
+  if (!isFreshMfaSession(ssoSession.auth_time, amr)) {
+    return c.json(
+      {
+        error: "Fresh MFA authentication (within 1 hour) is required.",
+        reauthUrl: "/login?return_to=%2Fssh",
+      },
+      403,
+    );
+  }
+
+  const body = await readJsonBody<{ code?: string }>(c);
+  const normCode = normalizeUserCode(body?.code?.trim() ?? "");
+  if (normCode.length < 6) {
+    return c.json({ error: "Enter a valid SSH verification code." }, 400);
+  }
+
+  const ip = getClientIp(c);
+  const [ipRl, userRl] = await Promise.all([
+    getIpCoordinator(c.env, ip).checkRateLimit("ssh_decide", 10, 600_000),
+    getUserCoordinator(c.env, user.id).checkRateLimit("ssh_decide", 10, 600_000),
+  ]);
+  if (!ipRl.allowed || !userRl.allowed) {
+    return c.json(
+      { error: "Too many SSH approval attempts. Please wait 10 minutes." },
+      429,
+      { "Retry-After": String(Math.max(ipRl.retryAfterSeconds, userRl.retryAfterSeconds, 60)) },
+    );
+  }
+
+  const coord = getSshSessionCoordinator(c.env, normCode);
+  const sess = await coord.getSshSession(normCode);
+  if (!sess || sess.status !== "pending") {
+    return c.json({ error: "SSH login code is invalid, expired, or already used." }, 404);
+  }
+
+  if (decision === "denied") {
+    const resolved = await coord.resolveSshSession(normCode, "denied", null);
+    if (!resolved) {
+      return c.json({ error: "SSH login request has already been processed." }, 409);
+    }
+    await writeAuditLog(c.env.DB, {
+      eventType: "ssh.agent_denied",
+      userId: user.id,
+      actor: user.email,
+      ipAddress: ip,
+      metadata: {
+        routerName: sess.routerName,
+        targetUser: sess.targetUser,
+        sshClientIp: sess.clientIp,
+      },
+    });
+    return c.json({ ok: true, decision: "denied", code: formatDeviceUserCode(normCode) });
+  }
+
+  const groups = await getUserGroups(c.env.DB, user.id);
+  const authz = resolveTargetUserPrincipals(groups, user.username, sess.targetUser);
+  if (!authz.ok) {
+    return c.json({ error: authz.error }, 403);
+  }
+
+  const signedRes = await issueSignedSshCertificate(c, {
+    user,
+    groups,
+    amr,
+    authTime: ssoSession.auth_time,
+    issuedVia: "router-agent",
+    publicKey: sess.publicKey,
+    requestedPrincipals: authz.principals,
+    ttlSeconds: SSH_AGENT_CERT_TTL_SECONDS,
+    enforceFreshMfaForAdmin: true,
+    routerName: sess.routerName,
+    sshClientIp: sess.clientIp,
+  });
+  if (signedRes.status !== 200) {
+    return c.json(signedRes.body, signedRes.status as 400);
+  }
+
+  const resultJson = JSON.stringify({
+    ...signedRes.body,
+    email: user.email,
+    routerName: sess.routerName,
+    targetUser: sess.targetUser,
+  });
+  const resolved = await coord.resolveSshSession(normCode, "approved", resultJson);
+  if (!resolved) {
+    const serial = Number(signedRes.body.serial);
+    if (Number.isInteger(serial) && serial > 0) {
+      await revokeSshCertBySerial(c.env.DB, serial, "session_race_expired");
+    }
+    return c.json({ error: "SSH login request expired or was already processed." }, 409);
+  }
+
+  return c.json({
+    ok: true,
+    decision: "approved",
+    serial: signedRes.body.serial,
+    routerName: sess.routerName,
+    targetUser: sess.targetUser,
+  });
+}
+
+app.post("/api/ssh/web/approve", (c) => handleSshWebDecision(c, "approved"));
+app.post("/api/ssh/web/deny", (c) => handleSshWebDecision(c, "denied"));
+
+app.post("/api/ssh/sign", async (c) => {
+  const auth = await resolveBearerAccessToken(c.env, c.req.header("authorization") ?? null);
+  if (!auth) {
+    return c.json({ error: "Invalid or expired access token." }, 401);
+  }
+  const scopes = auth.token.scope.split(/\s+/).filter(Boolean);
+  if (!scopes.includes("ssh:sign")) {
+    return c.json({ error: "Access token missing required ssh:sign scope." }, 403);
+  }
+  const rl = await getUserCoordinator(c.env, auth.user.id).checkRateLimit("ssh_sign", 20, 300_000);
+  if (!rl.allowed) {
+    return c.json({ error: "Too many certificate signing requests." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
+  const body = await readJsonBody<{
+    publicKey?: string;
+    principals?: string[] | string;
+    ttlSeconds?: number;
+  }>(c);
+  if (!body?.publicKey) {
+    return c.json({ error: "publicKey is required." }, 400);
+  }
+  const res = await issueSignedSshCertificate(c, {
+    user: auth.user,
+    groups: auth.groups,
+    amr: auth.amr,
+    authTime: auth.token.auth_time ?? 0,
+    issuedVia: "device-cli",
+    publicKey: body.publicKey,
+    requestedPrincipals: parseRequestedPrincipals(body.principals),
+    ttlSeconds: body.ttlSeconds,
+    enforceFreshMfaForAdmin: true,
+  });
+  return c.json(res.body, res.status as 200);
+});
+
+app.post("/api/account/ssh/sign", async (c) => {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  if (!ssoSession) {
+    return c.json({ error: "Active SSO session required." }, 401);
+  }
+  if (!isTrustedSsoSession(ssoSession)) {
+    return c.json(
+      { error: "SSH certificate signing is disabled on temporary untrusted-device sessions." },
+      403,
+    );
+  }
+  const user = await findUserById(c.env.DB, ssoSession.user_id);
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Account is inactive." }, 401);
+  }
+  const rl = await getUserCoordinator(c.env, user.id).checkRateLimit("ssh_sign", 20, 300_000);
+  if (!rl.allowed) {
+    return c.json({ error: "Too many certificate signing requests." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
+  const body = await readJsonBody<{
+    publicKey?: string;
+    principals?: string[] | string;
+    ttlSeconds?: number;
+  }>(c);
+  if (!body?.publicKey) {
+    return c.json({ error: "publicKey is required." }, 400);
+  }
+  const groups = await getUserGroups(c.env.DB, user.id);
+  const res = await issueSignedSshCertificate(c, {
+    user,
+    groups,
+    amr: parseJsonStringArray(ssoSession.amr_json),
+    authTime: ssoSession.auth_time,
+    issuedVia: "portal",
+    publicKey: body.publicKey,
+    requestedPrincipals: parseRequestedPrincipals(body.principals),
+    ttlSeconds: body.ttlSeconds,
+    enforceFreshMfaForAdmin: true,
+  });
+  return c.json(res.body, res.status as 200);
+});
+
+// Admin SSH CA endpoints
+app.get("/api/admin/ssh/certs", async (c) => {
+  const userId = c.req.query("userId")?.trim() || undefined;
+  const activeOnly = c.req.query("activeOnly") === "true";
+  const limitRaw = c.req.query("limit");
+  const limit = limitRaw ? Number(limitRaw) : 100;
+  const rows = await listSshCertAudits(c.env.DB, { userId, activeOnly, limit });
+  return c.json({
+    certs: rows.map((r) => ({
+      serial: Number(r.serial),
+      userId: r.user_id,
+      keyId: r.key_id,
+      principals: parseJsonStringArray(r.principals_json),
+      fingerprint: r.pubkey_fingerprint,
+      amr: parseJsonStringArray(r.amr_json),
+      issuedVia: r.issued_via,
+      ipAddress: r.ip_address,
+      validAfter: r.valid_after,
+      validBefore: r.valid_before,
+      revokedAt: r.revoked_at,
+      revokeReason: r.revoke_reason,
+      createdAt: r.created_at,
+    })),
+  });
+});
+
+app.post("/api/admin/ssh/revoke", async (c) => {
+  const body = await readJsonBody<{ serial?: number; reason?: string }>(c);
+  const serial = Number(body?.serial);
+  if (!Number.isInteger(serial) || serial <= 0) {
+    return c.json({ error: "Valid positive integer serial is required." }, 400);
+  }
+  const existing = await findSshCertBySerial(c.env.DB, serial);
+  if (!existing) {
+    return c.json({ error: "Certificate serial not found." }, 404);
+  }
+  const reason = body?.reason?.trim() || "revoked_by_admin";
+  const result = await revokeSshCertBySerial(c.env.DB, serial, reason);
+  if (!result.ok) {
+    return c.json({ ok: true, serial, alreadyRevoked: true, revokedAt: existing.revoked_at });
+  }
+  await writeAuditLog(c.env.DB, {
+    eventType: "admin.ssh_cert_revoked",
+    userId: existing.user_id,
+    actor: "admin-api",
+    ipAddress: getClientIp(c),
+    metadata: { serial, reason },
+  });
+  return c.json({ ok: true, serial, revokedAt: result.revokedAt });
+});
+
+app.post("/api/admin/ssh/mint", async (c) => {
+  const body = await readJsonBody<{
+    email?: string;
+    userId?: string;
+    publicKey?: string;
+    principals?: string[] | string;
+    ttlSeconds?: number;
+  }>(c);
+  if (!body?.publicKey) {
+    return c.json({ error: "publicKey is required." }, 400);
+  }
+  let user: UserRow | null = null;
+  if (body.userId) {
+    user = await findUserById(c.env.DB, body.userId);
+  } else if (body.email) {
+    user = await findUserByIdentifier(c.env.DB, body.email);
+  }
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Active user not found." }, 404);
+  }
+  const groups = await getUserGroups(c.env.DB, user.id);
+  const res = await issueSignedSshCertificate(c, {
+    user,
+    groups,
+    amr: ["admin"],
+    authTime: Math.floor(Date.now() / 1000),
+    issuedVia: "admin-api",
+    publicKey: body.publicKey,
+    requestedPrincipals: parseRequestedPrincipals(body.principals),
+    ttlSeconds: body.ttlSeconds,
+    enforceFreshMfaForAdmin: false,
+  });
+  return c.json(res.body, res.status as 200);
+});
+
+// Admin OTC endpoints
+app.get("/api/admin/otc", async (c) => {
+  const userId = c.req.query("userId")?.trim() || undefined;
+  const limitRaw = c.req.query("limit");
+  const limit = limitRaw ? Number(limitRaw) : 50;
+  const rows = await listOneTimeCodesAdmin(c.env.DB, { userId, limit });
+  return c.json({
+    oneTimeCodes: toOtcSummaries(rows).map((item, idx) => ({
+      ...item,
+      userId: rows[idx]?.user_id ?? null,
+    })),
+  });
+});
+
+app.post("/api/admin/otc", async (c) => {
+  const body = await readJsonBody<{
+    email?: string;
+    userId?: string;
+    label?: string;
+    codeTtlSeconds?: number;
+    sessionTtlSeconds?: number;
+  }>(c);
+  let user: UserRow | null = null;
+  if (body?.userId) {
+    user = await findUserById(c.env.DB, body.userId);
+  } else if (body?.email) {
+    user = await findUserByIdentifier(c.env.DB, body.email);
+  }
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Active user not found." }, 404);
+  }
+  const label = typeof body?.label === "string" ? body.label.trim().slice(0, 64) : "";
+  const codeTtlSeconds = clampOtcCodeTtl(body?.codeTtlSeconds);
+  const sessionTtlSeconds = clampOtcSessionTtl(body?.sessionTtlSeconds);
+  const code = generateOneTimeCode();
+  const normalized = normalizeOneTimeCode(code);
+  const codeHash = await sha256Hex(normalized);
+  const codePrefix = normalized.slice(0, 4);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const expiresAt = nowSeconds + codeTtlSeconds;
+
+  const created = await createOneTimeCode(c.env.DB, {
+    codeHash,
+    codePrefix,
+    userId: user.id,
+    label,
+    codeTtlSeconds,
+    sessionTtlSeconds,
+    expiresAt,
+    createdBySessionId: null,
+    createdByIp: getClientIp(c),
+  });
+  const origin = getExpectedOrigin(c.env);
+  const quickLoginUrl = `${origin}/login?tab=otc#otc=${encodeURIComponent(code)}`;
+
+  await writeAuditLog(c.env.DB, {
+    eventType: "admin.otc_created",
+    userId: user.id,
+    actor: "admin-api",
+    ipAddress: getClientIp(c),
+    metadata: {
+      otcId: created.id,
+      codePrefix,
+      label,
+      codeTtlSeconds,
+      sessionTtlSeconds,
+      expiresAt,
+    },
+  });
+
+  return c.json(
+    {
+      otcId: created.id,
+      userId: user.id,
+      email: user.email,
+      code,
+      codePrefix,
+      label,
+      quickLoginUrl,
+      codeTtlSeconds,
+      sessionTtlSeconds,
+      expiresAt,
+    },
+    201,
+  );
+});
+
+app.post("/api/admin/otc/revoke", async (c) => {
+  const body = await readJsonBody<{ otcId?: string }>(c);
+  const otcId = body?.otcId?.trim() ?? "";
+  if (!otcId) {
+    return c.json({ error: "otcId is required." }, 400);
+  }
+  const result = await revokeOneTimeCode(c.env.DB, { id: otcId });
+  if (!result.ok || !result.row) {
+    return c.json({ error: "One-time code not found." }, 404);
+  }
+  await writeAuditLog(c.env.DB, {
+    eventType: "admin.otc_revoked",
+    userId: result.row.user_id,
+    actor: "admin-api",
+    ipAddress: getClientIp(c),
+    metadata: { otcId, deletedSession: result.deletedSession },
+  });
+  return c.json({ ok: true, otcId, deletedSession: result.deletedSession });
+});
+
+app.notFound((c) => {
+  if (c.req.path.startsWith("/api/") || c.req.path.startsWith("/oauth2/")) {
+    return c.json({ error: "Not found" }, 404);
+  }
+  return errorHtml(c, 404, "Page Not Found", "The requested resource could not be found.");
+});
+
+app.onError((err, c) => {
+  console.error("Unhandled worker error:", err instanceof Error ? err.message : "unknown");
+  if (c.req.path.startsWith("/api/") || c.req.path.startsWith("/oauth2/")) {
+    return c.json({ error: "Internal server error" }, 500);
+  }
+  return errorHtml(c, 500, "Internal Server Error", "An unexpected error occurred.");
+});
+
+export default {
+  fetch: app.fetch,
+};
