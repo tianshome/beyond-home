@@ -10,6 +10,11 @@ VERSION="${VERSION:-dev}"
 DIST_DIR="${DIST_DIR:-./dist}"
 ASSETS_OUT_ROOT="${ASSETS_OUT_ROOT:-}"
 
+if ! [[ "$VERSION" =~ ^[0-9A-Za-z._+-]{1,64}$ ]]; then
+  echo "Invalid VERSION '${VERSION}' (expected ^[0-9A-Za-z._+-]{1,64}$)" >&2
+  exit 1
+fi
+
 LDFLAGS="-s -w -X main.version=${VERSION}"
 
 rm -rf "$DIST_DIR"

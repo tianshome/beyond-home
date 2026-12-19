@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -904,4 +905,77 @@ func TestGatewayWildcardAllowedUsersAndIdpForbiddenMessage(t *testing.T) {
 			t.Fatalf("stderr must not hardcode auth.example.org: %q", stderr.String())
 		}
 	})
+}
+
+type flakyListener struct {
+	net.Listener
+	errsRemaining atomic.Int32
+	acceptCalls   atomic.Int32
+}
+
+func (f *flakyListener) Accept() (net.Conn, error) {
+	f.acceptCalls.Add(1)
+	if f.errsRemaining.Add(-1) >= 0 {
+		return nil, errors.New("too many open files")
+	}
+	return f.Listener.Accept()
+}
+
+func TestGatewayAcceptBackoffAndMaxConnections(t *testing.T) {
+	tmpDir := t.TempDir()
+	hostKeyPath, _, _ := writeTempEd25519Key(t, tmpDir, "ssh_host_ed25519_key")
+	gw, err := New(Config{
+		ListenAddr:     "127.0.0.1:0",
+		UpstreamAddr:   "127.0.0.1:22",
+		IdpBaseURL:     "https://auth.example.org",
+		RouterName:     "test-router",
+		AgentToken:     "tok",
+		HostKeyPaths:   []string{hostKeyPath},
+		MaxConnections: 1,
+		Logger:         log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+	baseLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	fl := &flakyListener{Listener: baseLn}
+	fl.errsRemaining.Store(3)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- gw.Serve(ctx, fl)
+	}()
+
+	// Hold the single allowed connection slot open; second connection must be closed immediately.
+	c1, err := net.DialTimeout("tcp", baseLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial c1 failed after transient Accept errors: %v", err)
+	}
+	defer c1.Close()
+
+	c2, err := net.DialTimeout("tcp", baseLn.Addr().String(), 2*time.Second)
+	if err == nil {
+		_ = c2.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		buf := make([]byte, 32)
+		n, rErr := c2.Read(buf)
+		_ = c2.Close()
+		if n > 0 || rErr == nil {
+			t.Fatalf("expected second connection above MaxConnections=1 to be closed, got %d bytes err=%v", n, rErr)
+		}
+	}
+
+	_ = c1.Close()
+	cancel()
+	select {
+	case sErr := <-serveErrCh:
+		if sErr != nil {
+			t.Fatalf("Serve returned unexpected error: %v", sErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Serve did not exit after cancel")
+	}
 }

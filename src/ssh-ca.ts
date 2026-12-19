@@ -364,6 +364,7 @@ export function buildCertKeyId(opts: {
   serial: number;
   routerName?: string;
   agentId?: string;
+  clientIp?: string;
 }): string {
   const amrTag = opts.amr.length > 0 ? opts.amr.join("+") : "none";
   const parts = [`email=${opts.email}`, `amr=${amrTag}`, `via=${opts.issuedVia}`];
@@ -373,8 +374,66 @@ export function buildCertKeyId(opts: {
   if (opts.routerName && PRINCIPAL_RE.test(opts.routerName)) {
     parts.push(`host=${opts.routerName}`);
   }
+  if (opts.clientIp) {
+    const safeIp = opts.clientIp.replace(/[^0-9a-fA-F:.]/g, "").slice(0, 45);
+    if (safeIp) {
+      parts.push(`ip=${safeIp}`);
+    }
+  }
   parts.push(`serial=${opts.serial}`);
   return parts.join(",");
+}
+
+// OpenSSH PROTOCOL.krl constants
+const KRL_MAGIC = new Uint8Array([0x53, 0x53, 0x48, 0x4b, 0x52, 0x4c, 0x0a, 0x00]); // "SSHKRL\n\0"
+const KRL_FORMAT_VERSION = 1;
+const KRL_SECTION_CERTIFICATES = 1;
+const KRL_SECTION_CERT_SERIAL_LIST = 0x20;
+
+export function buildOpenSshKrl(opts: {
+  caPubkeyRaw: Uint8Array;
+  revokedSerials: Array<number | bigint>;
+  generatedDateSeconds?: number;
+  krlVersion?: bigint;
+  comment?: string;
+}): Uint8Array<ArrayBuffer> {
+  const generated = opts.generatedDateSeconds ?? Math.floor(Date.now() / 1000);
+  const version = opts.krlVersion ?? BigInt(generated);
+  const comment = opts.comment ?? "beyond-home-ssh-ca";
+
+  const serialSet = new Set<bigint>();
+  for (const raw of opts.revokedSerials) {
+    const n = typeof raw === "bigint" ? raw : BigInt(Math.trunc(raw));
+    if (n > 0n && n <= 0xffffffffffffffffn) {
+      serialSet.add(n);
+    }
+  }
+  const sortedSerials = Array.from(serialSet).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const parts: Uint8Array[] = [
+    KRL_MAGIC,
+    uint32BE(KRL_FORMAT_VERSION),
+    uint64BE(version),
+    uint64BE(BigInt(generated)),
+    uint64BE(0n), // flags
+    sshString(new Uint8Array(0)), // reserved
+    sshString(comment),
+  ];
+
+  if (sortedSerials.length > 0) {
+    const caKeyBlob = buildEd25519KeyBlob(opts.caPubkeyRaw);
+    const serialListPayload = concatBytes(sortedSerials.map((s) => uint64BE(s)));
+    const certSectionData = concatBytes([
+      sshString(caKeyBlob),
+      sshString(new Uint8Array(0)), // reserved
+      new Uint8Array([KRL_SECTION_CERT_SERIAL_LIST]),
+      sshString(serialListPayload),
+    ]);
+    parts.push(new Uint8Array([KRL_SECTION_CERTIFICATES]));
+    parts.push(sshString(certSectionData));
+  }
+
+  return concatBytes(parts);
 }
 
 export function generateSshAgentId(): string {

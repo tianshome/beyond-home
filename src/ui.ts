@@ -54,6 +54,7 @@ export interface SshAgentSummary {
   allowedUsers: string[];
   allowedGroupId: string | null;
   allowedGroupName: string | null;
+  allowGroupRoot?: boolean;
   ownerEmail: string;
   ownerDisplayName: string;
   ownerStillInGroup: boolean;
@@ -71,7 +72,9 @@ export interface SshApprovePageProps {
   routerName?: string;
   targetUser?: string;
   sshClientIp?: string;
+  agentIp?: string;
   browserIp?: string;
+  isLegacySharedToken?: boolean;
   expiresAt?: number;
   agentOwnerEmail?: string;
   accessGrantLabel?: string;
@@ -142,6 +145,7 @@ export interface EnrollPageProps {
   userGroupOptions?: GroupSummary[];
   ownedSshAgents?: SshAgentSummary[];
   sharedSshAgents?: SshAgentSummary[];
+  accessLogoutUrl?: string;
   flashMessage?: string;
   error?: string;
 }
@@ -155,6 +159,7 @@ export interface HomePageProps {
     expiresAt?: number;
   } | null;
   csrfToken?: string;
+  accessLogoutUrl?: string;
 }
 
 export interface LogoutPageProps {
@@ -165,6 +170,7 @@ export interface LogoutPageProps {
     expiresAt?: number;
   } | null;
   csrfToken: string;
+  accessLogoutUrl?: string;
 }
 
 const BRAND_MARK_SVG =
@@ -454,6 +460,12 @@ function renderOwnedSshAgentItem(
     `<label class="field-label">Grant access to</label>` +
     `<select class="input ssh-agent-group-select">${optionRows}</select>` +
     `</div>` +
+    `<div class="field">` +
+    `<label class="checkbox-row">` +
+    `<input type="checkbox" class="ssh-agent-group-root-checkbox"${agent.allowGroupRoot ? " checked" : ""}> ` +
+    `<span>Allow group members to log in as root</span>` +
+    `</label>` +
+    `</div>` +
     `</div>` +
     `</div>` +
     `<div class="cred-actions">` +
@@ -549,15 +561,15 @@ export function renderLoginPage(props: LoginPageProps): string {
     `<button type="button" id="btn-passkey-signin" class="btn btn-primary btn-block">Sign in with Passkey</button>` +
     `</div>` +
     `<div id="panel-u2f" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-u2f">` +
-    `<p class="panel-hint">Tap your FIDO U2F hardware security key (e.g., YubiKey) to verify your session.</p>` +
+    `<p class="panel-hint">Security key login requires your password. Use the Passkey tab for passwordless sign-in.</p>` +
     `<form id="form-u2f" class="stack-sm" novalidate>` +
     `<div class="field">` +
     `<label class="field-label" for="u2f-identifier">Email or username</label>` +
     `<input id="u2f-identifier" class="input" type="text" name="identifier" autocomplete="username" placeholder="you@j7n.moe" required>` +
     `</div>` +
     `<div class="field" id="u2f-password-field">` +
-    `<label class="field-label" for="u2f-password">Password <span class="label-optional">(if configured)</span></label>` +
-    `<input id="u2f-password" class="input" type="password" name="password" autocomplete="current-password" placeholder="Enter your password">` +
+    `<label class="field-label" for="u2f-password">Password</label>` +
+    `<input id="u2f-password" class="input" type="password" name="password" autocomplete="current-password" placeholder="Enter your password" required>` +
     `</div>` +
     `<button type="submit" id="btn-u2f-signin" class="btn btn-primary btn-block">Continue with Security Key</button>` +
     `</form>` +
@@ -729,6 +741,9 @@ export function renderSshApprovePage(props: SshApprovePageProps): string {
   const ipWarningBanner = ipMismatch
     ? `<div class="alert alert-warning" role="alert">The SSH connection originated from <strong>${escapeHtml(props.sshClientIp ?? "")}</strong>, while your browser IP is <strong>${escapeHtml(props.browserIp ?? "")}</strong>. Only approve if you initiated this SSH login.</div>`
     : "";
+  const legacyNoticeBanner = props.isLegacySharedToken
+    ? `<div class="alert alert-warning" role="alert">Legacy shared-token agent: host identity is not bound to a per-agent token. Issued certificates are restricted to local loopback (<code>127.0.0.1/32,::1/128</code>). Consider migrating to interactive agent linking.</div>`
+    : "";
 
   const targetBadgeClass =
     props.targetUser === "root" ? "badge badge-warning" : "badge badge-group";
@@ -744,8 +759,12 @@ export function renderSshApprovePage(props: SshApprovePageProps): string {
       `<div class="scope-badges"><span class="${targetBadgeClass}">${escapeHtml(props.targetUser ?? "")}</span></div>` +
       `</div>` +
       `<div class="device-client-row">` +
-      `<span class="field-label">SSH Client IP</span>` +
+      `<span class="field-label">SSH Client IP (agent-reported)</span>` +
       `<span class="input-mono">${escapeHtml(props.sshClientIp ?? "unknown")}</span>` +
+      `</div>` +
+      `<div class="device-client-row">` +
+      `<span class="field-label">Agent Source IP (verified)</span>` +
+      `<span class="input-mono">${escapeHtml(props.agentIp ?? "unknown")}</span>` +
       `</div>` +
       (props.agentOwnerEmail
         ? `<div class="device-client-row">` +
@@ -801,6 +820,7 @@ export function renderSshApprovePage(props: SshApprovePageProps): string {
     `<p class="card-subtitle">Confirm the router, account, and verification code shown in your terminal before approving.</p>` +
     `</header>` +
     errorBanner +
+    legacyNoticeBanner +
     ipWarningBanner +
     detailsBox +
     `<section id="ssh-decision-panel" class="${decisionClass}" role="status">` +
@@ -926,6 +946,13 @@ export function renderSshLinkPage(props: SshLinkPageProps): string {
     `<label class="field-label" for="ssh-link-group">Grant SSH access to</label>` +
     `<select id="ssh-link-group" class="input" name="allowedGroupId">${groupOptionRows}</select>` +
     `<p class="panel-hint">Only members of the selected group (while you remain in that group) can approve logins to this agent. You can change or revoke this anytime in /account.</p>` +
+    `</div>` +
+    `<div class="field">` +
+    `<label class="checkbox-row">` +
+    `<input id="ssh-link-allow-group-root" type="checkbox" name="allowGroupRoot"> ` +
+    `<span>Allow group members to log in as root</span>` +
+    `</label>` +
+    `<p class="panel-hint">Unchecked by default. When disabled, only the agent owner (or admins) can approve root SSH logins on this host.</p>` +
     `</div>` +
     `<div class="row-actions device-actions">` +
     `<button type="submit" id="btn-ssh-link-approve" class="btn btn-primary" data-ssh-link-action="approve">Link SSH Agent</button>` +
@@ -1096,7 +1123,7 @@ export function renderEnrollPage(props: EnrollPageProps): string {
       `<button type="button" id="btn-copy-otc-link" class="btn btn-secondary btn-sm">Copy link</button>` +
       `</div>` +
       `</div>` +
-      `<p class="panel-hint" id="otc-output-meta">Note: Cloudflare Access enforces a 1-hour policy timeout for OTC logins across *.j7n.me. Use /logout on the untrusted browser or revoke below when done.</p>` +
+      `<p class="panel-hint" id="otc-output-meta">Note: Cloudflare Access enforces a 1-hour policy timeout for OTC logins across Cloudflare Access apps. Use /logout on the untrusted browser or revoke below when done.</p>` +
       `</div>` +
       `</div>` +
       `<div class="otc-history">` +
@@ -1321,6 +1348,7 @@ export function renderEnrollPage(props: EnrollPageProps): string {
       "data-has-password": props.hasPassword ? "true" : "false",
       "data-has-totp": props.hasTotp ? "true" : "false",
       "data-has-invite": props.inviteToken ? "true" : "false",
+      "data-access-logout-url": props.accessLogoutUrl,
     },
     content,
   });
@@ -1380,6 +1408,7 @@ export function renderHomePage(props: HomePageProps): string {
     rootAttrs: {
       "data-page": "home",
       "data-csrf": props.csrfToken,
+      "data-access-logout-url": props.accessLogoutUrl,
     },
     content,
     includeScript: Boolean(user && props.csrfToken),
@@ -1401,7 +1430,7 @@ export function renderLogoutPage(props: LogoutPageProps): string {
       `</div>`
     : `<div class="home-user-card">` +
       `<div class="user-display-name">No active SSO session on this browser</div>` +
-      `<p class="panel-hint">You can still clear any cached Cloudflare Access session across *.j7n.me apps below.</p>` +
+      `<p class="panel-hint">You can still clear any cached Cloudflare Access session across Cloudflare Access apps below.</p>` +
       `</div>`;
 
   const content =
@@ -1410,12 +1439,14 @@ export function renderLogoutPage(props: LogoutPageProps): string {
     `<header class="brand-header">` +
     `<div class="brand-row">${BRAND_MARK_SVG}<span class="brand-name">j7n Zero-Trust SSO</span></div>` +
     `<h1 id="logout-heading" class="card-title">Sign out</h1>` +
-    `<p class="card-subtitle">Choose whether to sign out of SSO only or clear Cloudflare Access across *.j7n.me as well.</p>` +
+    `<p class="card-subtitle">Choose whether to sign out of SSO only or clear Cloudflare Access across Cloudflare Access apps as well.</p>` +
     `</header>` +
     `<div class="alert alert-error hidden" role="alert" id="global-alert"></div>` +
     sessionBlock +
     `<div class="stack-sm">` +
-    `<button type="button" id="btn-logout-access" class="btn btn-primary btn-block">Sign out everywhere (SSO + Cloudflare Access)</button>` +
+    (props.accessLogoutUrl
+      ? `<button type="button" id="btn-logout-access" class="btn btn-primary btn-block">Sign out everywhere (SSO + Cloudflare Access)</button>`
+      : "") +
     `<button type="button" id="btn-logout" class="btn btn-secondary btn-block">Sign out of SSO only</button>` +
     `<a class="btn btn-ghost btn-block" href="/">Back to Home</a>` +
     `</div>` +
@@ -1431,6 +1462,7 @@ export function renderLogoutPage(props: LogoutPageProps): string {
     rootAttrs: {
       "data-page": "logout",
       "data-csrf": props.csrfToken,
+      "data-access-logout-url": props.accessLogoutUrl,
     },
     content,
   });
@@ -2411,6 +2443,7 @@ export const AUTH_CLIENT_JS = `(() => {
   const csrfToken = root.getAttribute("data-csrf") || "";
   const authorizeQuery = root.getAttribute("data-authorize-query") || "";
   const returnTo = root.getAttribute("data-return-to") || "";
+  const accessLogoutUrl = root.getAttribute("data-access-logout-url") || "";
 
   const globalAlert = document.getElementById("global-alert");
   const flashAlert = document.getElementById("flash-alert");
@@ -2427,10 +2460,17 @@ export const AUTH_CLIENT_JS = `(() => {
     el.classList.remove("hidden");
   }
 
-  function showError(message) {
+  function showError(message, err) {
     setBanner(flashAlert, "");
     setBanner(statusBanner, "");
     setBanner(globalAlert, message);
+    if (globalAlert && err && typeof err.reauthUrl === "string" && err.reauthUrl.startsWith("/")) {
+      const link = document.createElement("a");
+      link.href = err.reauthUrl;
+      link.className = "footer-link";
+      link.textContent = " Sign in again";
+      globalAlert.appendChild(link);
+    }
   }
 
   function showSuccess(message) {
@@ -2460,11 +2500,14 @@ export const AUTH_CLIENT_JS = `(() => {
     }
     try {
       const parsed = new URL(trimmed, window.location.origin);
-      if (
-        parsed.origin === window.location.origin ||
-        parsed.origin === "https://tianshome.cloudflareaccess.com"
-      ) {
+      if (parsed.origin === window.location.origin) {
         return parsed.toString();
+      }
+      if (accessLogoutUrl) {
+        const allowedLogout = new URL(accessLogoutUrl);
+        if (parsed.origin === allowedLogout.origin && parsed.pathname === allowedLogout.pathname) {
+          return parsed.toString();
+        }
       }
     } catch {
       // Fallback below
@@ -2616,6 +2659,9 @@ export const AUTH_CLIENT_JS = `(() => {
       const err = new Error(msg);
       err.status = res.status;
       err.payload = data;
+      if (res.status === 403 && data && typeof data.reauthUrl === "string") {
+        err.reauthUrl = safeRedirect(data.reauthUrl);
+      }
       throw err;
     }
     return data;
@@ -2716,7 +2762,7 @@ export const AUTH_CLIENT_JS = `(() => {
             window.location.assign(safeRedirect(data.redirectTo || "/"));
             return;
           }
-          window.location.assign(includeAccess ? "https://tianshome.cloudflareaccess.com/cdn-cgi/access/logout" : "/");
+          window.location.assign(includeAccess && accessLogoutUrl ? safeRedirect(accessLogoutUrl) : "/login?logged_out=1");
         } catch (err) {
           setBusy(btn, false);
           showError(err && err.message ? err.message : "Could not sign out.");
@@ -3025,20 +3071,15 @@ export const AUTH_CLIENT_JS = `(() => {
         const pwInput = document.getElementById("u2f-password");
         const identifier = idInput ? idInput.value.trim() : "";
         const password = pwInput ? pwInput.value : "";
-        if (!identifier) {
-          showError("Enter your email or username.");
-          if (idInput) idInput.focus();
+        if (!identifier || !password) {
+          showError("Enter your email or username and password. Use the Passkey tab for passwordless sign-in.");
+          if (!identifier && idInput) idInput.focus();
+          else if (pwInput) pwInput.focus();
           return;
         }
         setBusy(u2fBtn, true, "Preparing security key...");
         try {
-          const start = await apiPost("/api/auth/u2f/options", { identifier });
-          if (start.requiresPassword && !password) {
-            setBusy(u2fBtn, false);
-            showError("Enter your password, then continue to touch your security key.");
-            if (pwInput) pwInput.focus();
-            return;
-          }
+          const start = await apiPost("/api/auth/u2f/options", { identifier, password });
           const pkOpts = prepareRequestOptions(start.options);
           pkOpts.userVerification = pkOpts.userVerification || "discouraged";
           setBusy(u2fBtn, true, "Touch your security key...");
@@ -3049,7 +3090,7 @@ export const AUTH_CLIENT_JS = `(() => {
           showStatus("Verifying security key...");
           const result = await apiPost("/api/auth/u2f/verify", {
             identifier,
-            password: password || undefined,
+            password,
             challengeId: start.challengeId,
             credential: serializeAssertion(cred),
             authorizeQuery,
@@ -3373,7 +3414,7 @@ export const AUTH_CLIENT_JS = `(() => {
         showSuccess((kind === "passkey" ? "Passkey" : "Security key") + " registered successfully.");
       } catch (err) {
         const msg = formatWebAuthnError(err);
-        if (msg) showError(msg);
+        if (msg) showError(msg, err);
       } finally {
         setBusy(btn, false);
       }
@@ -3422,7 +3463,7 @@ export const AUTH_CLIENT_JS = `(() => {
           const codeInput = document.getElementById("totp-confirm-code");
           if (codeInput) codeInput.focus();
         } catch (err) {
-          showError(err && err.message ? err.message : "Could not start authenticator setup.");
+          showError(err && err.message ? err.message : "Could not start authenticator setup.", err);
         } finally {
           setBusy(totpBeginBtn, false);
         }
@@ -3470,7 +3511,7 @@ export const AUTH_CLIENT_JS = `(() => {
           }
           showSuccess("Authenticator app enabled. Save your one-time recovery codes above.");
         } catch (err) {
-          showError(err && err.message ? err.message : "Invalid verification code.");
+          showError(err && err.message ? err.message : "Invalid verification code.", err);
         } finally {
           setBusy(totpConfirmBtn, false);
         }
@@ -3623,7 +3664,7 @@ export const AUTH_CLIENT_JS = `(() => {
             if (revokeBtn) revokeBtn.classList.remove("hidden");
             if (confirmBtn) confirmBtn.classList.add("hidden");
             if (cancelBtn) cancelBtn.classList.add("hidden");
-            showError(err && err.message ? err.message : "Could not revoke credential.");
+            showError(err && err.message ? err.message : "Could not revoke credential.", err);
           }
         }
       });
@@ -3745,7 +3786,7 @@ export const AUTH_CLIENT_JS = `(() => {
           appendOtcRow(otc);
           showSuccess("One-time login code generated. Copy or scan it before it expires.");
         } catch (err) {
-          showError(err && err.message ? err.message : "Could not generate one-time code.");
+          showError(err && err.message ? err.message : "Could not generate one-time code.", err);
         } finally {
           setBusy(otcCreateBtn, false);
         }
@@ -3820,9 +3861,11 @@ export const AUTH_CLIENT_JS = `(() => {
           const nameInput = row.querySelector(".ssh-agent-name-input");
           const usersInput = row.querySelector(".ssh-agent-users-input");
           const groupSelect = row.querySelector(".ssh-agent-group-select");
+          const groupRootCheckbox = row.querySelector(".ssh-agent-group-root-checkbox");
           const name = nameInput ? nameInput.value.trim() : "";
           const allowedUsers = usersInput ? usersInput.value.trim() : "";
           const allowedGroupId = groupSelect ? groupSelect.value : "";
+          const allowGroupRoot = Boolean(allowedGroupId && groupRootCheckbox && groupRootCheckbox.checked);
 
           setBusy(target, true, "Saving...");
           try {
@@ -3831,6 +3874,7 @@ export const AUTH_CLIENT_JS = `(() => {
               name,
               allowedUsers,
               allowedGroupId,
+              allowGroupRoot,
             });
             const updated = data && data.agent ? data.agent : null;
             if (updated) {
@@ -3839,6 +3883,9 @@ export const AUTH_CLIENT_JS = `(() => {
               if (nameInput) nameInput.value = updated.name;
               if (usersInput && Array.isArray(updated.allowedUsers)) {
                 usersInput.value = updated.allowedUsers.join(",");
+              }
+              if (groupRootCheckbox) {
+                groupRootCheckbox.checked = Boolean(updated.allowedGroupId && updated.allowGroupRoot);
               }
               const badgeEl = row.querySelector(".badge-group, .badge-neutral:last-child, .badge-warning");
               const allBadges = row.querySelectorAll(".cred-title-row .badge");
@@ -3857,7 +3904,7 @@ export const AUTH_CLIENT_JS = `(() => {
             }
             showSuccess("SSH agent settings saved.");
           } catch (err) {
-            showError(err && err.message ? err.message : "Could not update SSH agent.");
+            showError(err && err.message ? err.message : "Could not update SSH agent.", err);
           } finally {
             setBusy(target, false);
           }
@@ -4052,6 +4099,7 @@ export const AUTH_CLIENT_JS = `(() => {
     const nameInput = document.getElementById("ssh-link-name");
     const usersInput = document.getElementById("ssh-link-users");
     const groupSelect = document.getElementById("ssh-link-group");
+    const allowGroupRootCheckbox = document.getElementById("ssh-link-allow-group-root");
     const approveBtn = document.getElementById("btn-ssh-link-approve");
     const denyBtn = document.getElementById("btn-ssh-link-deny");
     const formSection = document.getElementById("ssh-link-form-section");
@@ -4073,12 +4121,14 @@ export const AUTH_CLIENT_JS = `(() => {
       setBusy(activeBtn, true, isApprove ? "Linking..." : "Denying...");
       if (otherBtn) otherBtn.disabled = true;
       try {
+        const selectedGroupId = groupSelect ? groupSelect.value : "";
         const payload = isApprove
           ? {
               code,
               name: nameInput ? nameInput.value.trim() : "",
               allowedUsers: usersInput ? usersInput.value.trim() : "",
-              allowedGroupId: groupSelect ? groupSelect.value : "",
+              allowedGroupId: selectedGroupId,
+              allowGroupRoot: Boolean(selectedGroupId && allowGroupRootCheckbox && allowGroupRootCheckbox.checked),
             }
           : { code };
         const data = await apiPost(

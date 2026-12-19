@@ -15,6 +15,7 @@ import {
   type EcJwk,
 } from "../src/crypto.ts";
 import {
+  buildOpenSshKrl,
   computeOpenSshFingerprint,
   formatOpenSshEd25519Pubkey,
   normalizeUserCode,
@@ -46,6 +47,7 @@ registerHooks({
 });
 
 const { default: worker } = await import("../src/index.ts");
+const { AuthCoordinator } = await import("../src/do-limiter.ts");
 
 class SqliteD1Mock implements D1DatabaseLike {
   readonly db: DatabaseSync;
@@ -225,6 +227,7 @@ class MemoryCoordinatorNamespace implements AuthCoordinatorNamespace {
             clientVersion: row.clientVersion,
             publicKey: row.publicKey,
             agentId: row.agentId ?? null,
+            agentIp: row.agentIp ?? null,
             status: row.expiresAt <= Date.now() ? "expired" : row.status,
             createdAt: row.createdAt,
             expiresAt: row.expiresAt,
@@ -368,7 +371,8 @@ async function createSshTestHarness() {
   const s2 = readFileSync(new URL("../migrations/0002_ssh_ca.sql", import.meta.url), "utf8");
   const s3 = readFileSync(new URL("../migrations/0003_one_time_codes.sql", import.meta.url), "utf8");
   const s4 = readFileSync(new URL("../migrations/0004_ssh_agents.sql", import.meta.url), "utf8");
-  const db = new SqliteD1Mock(`${s1}\n${s2}\n${s3}\n${s4}`);
+  const s5 = readFileSync(new URL("../migrations/0005_security_hardening.sql", import.meta.url), "utf8");
+  const db = new SqliteD1Mock(`${s1}\n${s2}\n${s3}\n${s4}\n${s5}`);
   const coord = new MemoryCoordinatorNamespace();
 
   const oidcKp = await crypto.subtle.generateKey(
@@ -1175,6 +1179,8 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
       assert.ok(out.includes("Type: ssh-ed25519-cert-v01@openssh.com user certificate"));
       assert.ok(out.includes("host=akld1"));
       assert.ok(out.includes("j7n-ssh-root"));
+      assert.ok(out.includes("source-address 127.0.0.1/32,::1/128"));
+      assert.ok(out.includes("ip="));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -1565,6 +1571,27 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
     ).json()) as { owned: unknown[]; shared: unknown[] };
     assert.equal(carolList.shared.length, 0);
 
+    // Bob is denied root by default until Alice enables allowGroupRoot
+    const bobRootDenied = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/web/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieFor(bobSess) },
+        body: JSON.stringify({ code: loginSess.code }),
+      }),
+      env,
+    );
+    assert.equal(bobRootDenied.status, 403);
+
+    const enableRootUpdate = await worker.fetch(
+      new Request("https://auth.example.org/api/account/ssh/agents/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieFor(aliceSess) },
+        body: JSON.stringify({ agentId: linked.agentId, allowedGroupId: alphaGroup.id, allowGroupRoot: true }),
+      }),
+      env,
+    );
+    assert.equal(enableRootUpdate.status, 200);
+
     // Bob approves login and certificate carries ONLY bh-agent.<id>.root principal
     const bobApprove = await worker.fetch(
       new Request("https://auth.example.org/api/ssh/web/approve", {
@@ -1679,5 +1706,171 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
       env,
     );
     assert.equal(postRevokeWait.status, 401);
+  });
+
+  it("blocks OTC tokens on POST /api/ssh/sign and serves valid binary OpenSSH KRL verified by ssh-keygen -Q", async () => {
+    const { db, env, adminToken, userPubOpenSsh } = await createSshTestHarness();
+    const nowIso = new Date().toISOString();
+    const nowSec = Math.floor(Date.now() / 1000);
+    await db
+      .prepare("INSERT INTO users (id, email, username, display_name, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'active', ?, ?)")
+      .bind("u-krl-1", "krl@j7n.moe", "krluser", "KRL User", nowIso, nowIso)
+      .run();
+    await db
+      .prepare("INSERT INTO groups (id, name, description, created_at) VALUES ('g-adm', 'admins', '', ?)")
+      .bind(nowIso)
+      .run();
+    await db
+      .prepare("INSERT INTO user_groups (user_id, group_id, created_at) VALUES ('u-krl-1', 'g-adm', ?)")
+      .bind(nowIso)
+      .run();
+    await db
+      .prepare(
+        "INSERT OR REPLACE INTO oidc_clients (client_id, client_secret_hash, name, redirect_uris_json, require_pkce, token_endpoint_auth_method, allowed_scopes_json, created_at, updated_at) VALUES ('j7n-ssh-cli', 'none', 'CLI', '[]', 0, 'none', '[\"openid\",\"email\",\"profile\",\"groups\",\"ssh:sign\"]', ?, ?)",
+      )
+      .bind(nowIso, nowIso)
+      .run();
+
+    // OTC-authenticated bearer token must be rejected on POST /api/ssh/sign
+    const otcToken = randomToken(24);
+    await db
+      .prepare(
+        "INSERT INTO access_tokens (id, token_hash, user_id, client_id, scope, amr_json, auth_time, expires_at, created_at) VALUES ('at-otc', ?, 'u-krl-1', 'j7n-ssh-cli', 'openid ssh:sign', '[\"otc\"]', ?, ?, ?)",
+      )
+      .bind(await sha256Hex(otcToken), nowSec, nowSec + 600, nowIso)
+      .run();
+    const otcSignRes = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/sign", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${otcToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ publicKey: userPubOpenSsh }),
+      }),
+      env,
+    );
+    assert.equal(otcSignRes.status, 403);
+
+    // Mint two certs, revoke the first, validate KRL with real ssh-keygen -Q
+    const mint = async () => {
+      const r = await worker.fetch(
+        new Request("https://auth.example.org/api/admin/ssh/mint", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ userId: "u-krl-1", publicKey: userPubOpenSsh, ttlSeconds: 300 }),
+        }),
+        env,
+      );
+      assert.equal(r.status, 200);
+      return (await r.json()) as { serial: number; certificate: string };
+    };
+    const cert1 = await mint();
+    const cert2 = await mint();
+
+    const revokeRes = await worker.fetch(
+      new Request("https://auth.example.org/api/admin/ssh/revoke", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ serial: cert1.serial, reason: "krl-test" }),
+      }),
+      env,
+    );
+    assert.equal(revokeRes.status, 200);
+
+    const krlRes = await worker.fetch(new Request("https://auth.example.org/api/ssh/revoked.krl"), env);
+    assert.equal(krlRes.status, 200);
+    assert.equal(krlRes.headers.get("Content-Type"), "application/octet-stream");
+    const krlBytes = new Uint8Array(await krlRes.arrayBuffer());
+    assert.deepEqual(Array.from(krlBytes.slice(0, 8)), [0x53, 0x53, 0x48, 0x4b, 0x52, 0x4c, 0x0a, 0x00]);
+
+    const tmp = mkdtempSync(join(tmpdir(), "bh-krl-test-"));
+    try {
+      const krlFile = join(tmp, "revoked.krl");
+      const c1File = join(tmp, "c1-cert.pub");
+      const c2File = join(tmp, "c2-cert.pub");
+      writeFileSync(krlFile, krlBytes);
+      writeFileSync(c1File, cert1.certificate, "utf8");
+      writeFileSync(c2File, cert2.certificate, "utf8");
+
+      // Revoked cert must fail ssh-keygen -Q
+      let revokedFailed = false;
+      try {
+        execFileSync("ssh-keygen", ["-Q", "-f", krlFile, c1File], { encoding: "utf8", stdio: "pipe" });
+      } catch (err) {
+        const out = `${(err as { stdout?: string }).stdout ?? ""}${(err as { stderr?: string }).stderr ?? ""}`;
+        assert.ok(out.includes("REVOKED"), `expected REVOKED output, got: ${out}`);
+        revokedFailed = true;
+      }
+      assert.equal(revokedFailed, true);
+
+      // Active cert must pass ssh-keygen -Q
+      const okOut = execFileSync("ssh-keygen", ["-Q", "-f", krlFile, c2File], { encoding: "utf8" });
+      assert.ok(okOut.includes("ok"));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // Empty KRL helper sanity check
+    const pubRaw = new Uint8Array(Buffer.from(env.SSH_CA_ED25519_PUB_RAW_B64, "base64"));
+    const emptyKrl = buildOpenSshKrl({ caPubkeyRaw: pubRaw, revokedSerials: [] });
+    assert.deepEqual(Array.from(emptyKrl.slice(0, 8)), [0x53, 0x53, 0x48, 0x4b, 0x52, 0x4c, 0x0a, 0x00]);
+  });
+
+  it("enforces atomic single-consume across concurrent AuthCoordinator waitSshSession & waitSshLinkSession calls", async () => {
+    const sqlite = new DatabaseSync(":memory:");
+    const sqlShim = {
+      exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
+        const trimmed = query.trim();
+        if (/^(CREATE|ALTER|DELETE|INSERT|UPDATE)\b/i.test(trimmed) && !/\bRETURNING\b/i.test(trimmed)) {
+          if (bindings.length === 0) {
+            sqlite.exec(trimmed);
+          } else {
+            sqlite.prepare(trimmed).run(...(bindings as never[]));
+          }
+          return { toArray: () => [] as T[] };
+        }
+        const rows = sqlite.prepare(trimmed).all(...(bindings as never[])) as T[];
+        return { toArray: () => rows };
+      },
+    };
+    const fakeCtx = { storage: { sql: sqlShim } } as unknown as DurableObjectState;
+    const coord = new AuthCoordinator(fakeCtx, {} as Env);
+
+    const pollHash = await sha256Hex("secret-poll-token");
+    await coord.createSshSession({
+      code: "ABCD1234",
+      pollTokenHash: pollHash,
+      routerName: "r1",
+      targetUser: "root",
+      clientIp: "198.51.100.1",
+      clientVersion: "SSH-2.0-OpenSSH_9.6",
+      publicKey: "ssh-ed25519 AAAA",
+      agentIp: "203.0.113.9",
+      ttlMs: 60_000,
+    });
+    const info = await coord.getSshSession("ABCD1234");
+    assert.equal(info?.agentIp, "203.0.113.9");
+    await coord.resolveSshSession("ABCD1234", "approved", JSON.stringify({ certificate: "cert-once" }));
+
+    const [w1, w2] = await Promise.all([
+      coord.waitSshSession("ABCD1234", pollHash, 1000),
+      coord.waitSshSession("ABCD1234", pollHash, 1000),
+    ]);
+    const statuses = [w1.status, w2.status].sort();
+    assert.deepEqual(statuses, ["approved", "not_found"]);
+
+    await coord.createSshLinkSession({
+      code: "WXYZ5678",
+      pollTokenHash: pollHash,
+      routerName: "r2",
+      allowedUsersCsv: "root",
+      agentIp: "203.0.113.10",
+      ttlMs: 60_000,
+    });
+    await coord.resolveSshLinkSession("WXYZ5678", "approved", JSON.stringify({ token: "bha_once" }));
+    const [lw1, lw2] = await Promise.all([
+      coord.waitSshLinkSession("WXYZ5678", pollHash, 1000),
+      coord.waitSshLinkSession("WXYZ5678", pollHash, 1000),
+    ]);
+    const linkStatuses = [lw1.status, lw2.status].sort();
+    assert.deepEqual(linkStatuses, ["approved", "not_found"]);
   });
 });

@@ -15,6 +15,7 @@ DEFAULT_SERVICE_NAME="beyond-home-ssh-agent"
 DEFAULT_BIN_PATH="/usr/local/bin/beyond-home-ssh-agent"
 DEFAULT_ENV_DIR="/etc/beyond-home-ssh-agent"
 SSH_CA_PUBKEY_DEST="/etc/ssh/beyond_home_user_ca.pub"
+SSH_CA_KRL_DEST="/etc/ssh/beyond_home_revoked.krl"
 SSH_CA_PRINCIPALS_DIR="/etc/ssh/auth_principals"
 SSH_CA_DROPIN_PATH="/etc/ssh/sshd_config.d/45-beyond-home-ca.conf"
 AUTHORIZED_KEYS_PATH="/root/.ssh/authorized_keys"
@@ -53,6 +54,7 @@ REPO="${SSH_AGENT_REPO:-$DEFAULT_REPO}"
 ARCH=""
 LOCAL_BINARY=""
 CA_PUBKEY_FILE=""
+CA_FINGERPRINT=""
 SERVICE_NAME="${SSH_AGENT_SERVICE_NAME:-$DEFAULT_SERVICE_NAME}"
 BIN_PATH="${SSH_AGENT_BIN_PATH:-$DEFAULT_BIN_PATH}"
 ENV_DIR="${SSH_AGENT_ENV_DIR:-$DEFAULT_ENV_DIR}"
@@ -107,6 +109,7 @@ Options:
   --skip-checksum          Skip SHA256SUMS verification (enabled by default)
   --no-ssh-ca              Skip configuring OpenSSH sshd User CA trust (env: SSH_AGENT_NO_SSH_CA=1)
   --ca-pubkey-file <path>  Read Ed25519 SSH User CA public key from local file
+  --ca-fingerprint <fp>    Pin expected SSH User CA fingerprint (SHA256:...)
   --service-name <name>    systemd unit name (default: beyond-home-ssh-agent; env: SSH_AGENT_SERVICE_NAME)
   --bin-path <path>        Binary destination (default: /usr/local/bin/beyond-home-ssh-agent; env: SSH_AGENT_BIN_PATH)
   --env-dir <dir>          Token env directory (default: /etc/beyond-home-ssh-agent; env: SSH_AGENT_ENV_DIR)
@@ -222,6 +225,11 @@ while [ "$#" -gt 0 ]; do
       CA_PUBKEY_FILE="$2"
       shift 2
       ;;
+    --ca-fingerprint)
+      require_arg "$@"
+      CA_FINGERPRINT="$2"
+      shift 2
+      ;;
     --service-name)
       require_arg "$@"
       SERVICE_NAME="$2"
@@ -254,11 +262,126 @@ done
 SERVICE_NAME="${SERVICE_NAME%.service}"
 ENV_FILE="${ENV_DIR}/agent.env"
 UNIT_PATH="/etc/systemd/system/${SERVICE_NAME}.service"
+KRL_SYNC_HELPER_PATH="${BIN_PATH}-krl-sync"
+KRL_SYNC_SERVICE_PATH="/etc/systemd/system/${SERVICE_NAME}-krl-sync.service"
+KRL_SYNC_TIMER_PATH="/etc/systemd/system/${SERVICE_NAME}-krl-sync.timer"
 
 # Normalize VERSION tag
 if [ "$VERSION" != "latest" ] && [[ "$VERSION" != v* ]]; then
   VERSION="v${VERSION}"
 fi
+
+validate_addr_port() {
+  local label="$1"
+  local val="$2"
+  local port=""
+  if [[ "$val" =~ ^(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]*):([0-9]{1,5})$ ]]; then
+    port="${BASH_REMATCH[2]}"
+  else
+    die "Invalid ${label} '${val}' (expected host:port or :port)."
+  fi
+  if [ "$((10#$port))" -lt 1 ] || [ "$((10#$port))" -gt 65535 ]; then
+    die "Invalid port in ${label} '${val}' (must be 1..65535)."
+  fi
+}
+
+validate_abs_safe_path() {
+  local label="$1"
+  local val="$2"
+  if ! [[ "$val" =~ ^/[a-zA-Z0-9._/-]+$ ]] || [[ "$val" == *".."* ]]; then
+    die "Invalid ${label} '${val}' (must be an absolute path without '..' or special characters)."
+  fi
+}
+
+validate_idp_url() {
+  local raw="$1"
+  if [[ "$raw" =~ [[:space:]] ]]; then
+    die "--idp-url must not contain whitespace."
+  fi
+  if [[ "$raw" == https://* ]]; then
+    if ! [[ "$raw" =~ ^https://[a-zA-Z0-9._:\[\]-]+(/[^[:space:]?#]*)?$ ]]; then
+      die "Invalid --idp-url '${raw}'."
+    fi
+    return 0
+  fi
+  if [[ "$raw" =~ ^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?(/[^[:space:]?#]*)?$ ]]; then
+    return 0
+  fi
+  die "--idp-url must use https:// (plain http:// is allowed only for localhost/loopback): '${raw}'"
+}
+
+validate_inputs() {
+  if ! [[ "$SERVICE_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$ ]] || [[ "$SERVICE_NAME" == *".."* ]]; then
+    die "Invalid --service-name '${SERVICE_NAME}'."
+  fi
+  case "$SERVICE_NAME" in
+    ssh|sshd|systemd-journald|systemd-logind|dbus|networking|NetworkManager)
+      die "Refusing reserved --service-name '${SERVICE_NAME}'."
+      ;;
+  esac
+
+  validate_abs_safe_path "--bin-path" "$BIN_PATH"
+  case "$BIN_PATH" in
+    /|/bin|/bin/*|/usr/bin|/usr/bin/*|/sbin|/sbin/*|/usr/sbin|/usr/sbin/*)
+      die "Refusing unsafe --bin-path '${BIN_PATH}'."
+      ;;
+  esac
+
+  validate_abs_safe_path "--env-dir" "$ENV_DIR"
+  case "$ENV_DIR" in
+    /|/etc|/usr|/var|/home|/root)
+      die "Refusing unsafe --env-dir '${ENV_DIR}'."
+      ;;
+  esac
+
+  validate_addr_port "--listen" "$LISTEN_ADDR"
+  validate_addr_port "--upstream" "$UPSTREAM_ADDR"
+
+  if [ -n "$ROUTER_NAME" ] && ! [[ "$ROUTER_NAME" =~ ^[a-zA-Z0-9._-]{1,64}$ ]]; then
+    die "Invalid --router-name '${ROUTER_NAME}'."
+  fi
+
+  if [ -n "$ALLOWED_USERS" ] && [ "$ALLOWED_USERS" != "*" ]; then
+    local IFS_SAVED="$IFS"
+    IFS=','
+    local u
+    for u in $ALLOWED_USERS; do
+      if ! [[ "$u" =~ ^[a-zA-Z0-9._-]{1,32}$ ]]; then
+        IFS="$IFS_SAVED"
+        die "Invalid username in --allowed-users: '${u}'."
+      fi
+    done
+    IFS="$IFS_SAVED"
+  fi
+
+  if [ -n "$HOST_KEYS" ]; then
+    local IFS_SAVED="$IFS"
+    IFS=','
+    local hk
+    for hk in $HOST_KEYS; do
+      validate_abs_safe_path "--host-keys entry" "$hk"
+    done
+    IFS="$IFS_SAVED"
+  fi
+
+  if ! [[ "$REPO" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]; then
+    die "Invalid --repo '${REPO}' (expected owner/repo)."
+  fi
+
+  if [ "$VERSION" != "latest" ] && ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([0-9A-Za-z._+-]*)?$ ]]; then
+    die "Invalid --version '${VERSION}'."
+  fi
+
+  if [ -n "$CA_FINGERPRINT" ] && ! [[ "$CA_FINGERPRINT" =~ ^SHA256:[A-Za-z0-9+/=]{43,44}$ ]]; then
+    die "Invalid --ca-fingerprint '${CA_FINGERPRINT}' (expected SHA256:...)."
+  fi
+
+  if [ "$EXPLICIT_IDP_URL" -eq 1 ]; then
+    validate_idp_url "$IDP_URL"
+  fi
+}
+
+validate_inputs
 
 # Resolve privilege escalation helper
 if [ "$(id -u)" -eq 0 ]; then
@@ -267,11 +390,6 @@ else
   command -v sudo >/dev/null 2>&1 || die "Root privileges or sudo are required."
   SUDO="sudo"
 fi
-
-# Guard against empty/unsafe paths
-[ -n "$SERVICE_NAME" ] || die "--service-name must not be empty"
-[ -n "$BIN_PATH" ] || die "--bin-path must not be empty"
-[ -n "$ENV_DIR" ] && [ "$ENV_DIR" != "/" ] || die "--env-dir must be a non-root directory path"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -396,6 +514,10 @@ do_uninstall() {
   record_authorized_keys_pre
 
   if command -v systemctl >/dev/null 2>&1; then
+    if $SUDO systemctl list-unit-files "${SERVICE_NAME}-krl-sync.timer" >/dev/null 2>&1; then
+      $SUDO systemctl disable --now "${SERVICE_NAME}-krl-sync.timer" >/dev/null 2>&1 || true
+    fi
+    $SUDO systemctl stop "${SERVICE_NAME}-krl-sync.service" >/dev/null 2>&1 || true
     if $SUDO systemctl list-unit-files "${SERVICE_NAME}.service" >/dev/null 2>&1; then
       $SUDO systemctl disable --now "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
     fi
@@ -405,6 +527,18 @@ do_uninstall() {
   if $SUDO test -f "$UNIT_PATH"; then
     $SUDO rm -f "$UNIT_PATH"
     log "Removed ${UNIT_PATH}"
+  fi
+  if $SUDO test -f "$KRL_SYNC_TIMER_PATH"; then
+    $SUDO rm -f "$KRL_SYNC_TIMER_PATH"
+    log "Removed ${KRL_SYNC_TIMER_PATH}"
+  fi
+  if $SUDO test -f "$KRL_SYNC_SERVICE_PATH"; then
+    $SUDO rm -f "$KRL_SYNC_SERVICE_PATH"
+    log "Removed ${KRL_SYNC_SERVICE_PATH}"
+  fi
+  if $SUDO test -f "$KRL_SYNC_HELPER_PATH"; then
+    $SUDO rm -f "$KRL_SYNC_HELPER_PATH"
+    log "Removed ${KRL_SYNC_HELPER_PATH}"
   fi
 
   if command -v systemctl >/dev/null 2>&1; then
@@ -443,12 +577,22 @@ do_uninstall() {
         log "Removed bh-agent.${saved_agent_id}.* principals from ${pfile}"
       fi
     done < <($SUDO find "$SSH_CA_PRINCIPALS_DIR" -maxdepth 1 -type f 2>/dev/null || true)
+  elif [ "$PURGE" -eq 0 ] && [ -z "$saved_agent_id" ] && $SUDO test -d "$SSH_CA_PRINCIPALS_DIR"; then
+    local legacy_user pfile
+    for legacy_user in root ubuntu; do
+      pfile="${SSH_CA_PRINCIPALS_DIR}/${legacy_user}"
+      if $SUDO test -f "$pfile" && $SUDO grep -Eq '^(j7n-ssh-root|j7n-ssh-admins)$' "$pfile" 2>/dev/null; then
+        $SUDO grep -Ev '^(j7n-ssh-root|j7n-ssh-admins)$' "$pfile" > "$TMP_DIR/pfile.clean" || true
+        $SUDO install -m 0644 -o root -g root "$TMP_DIR/pfile.clean" "$pfile"
+        log "Removed legacy shared-token principals (j7n-ssh-root/j7n-ssh-admins) from ${pfile}"
+      fi
+    done
   fi
 
   if [ "$PURGE" -eq 1 ]; then
     local sshd_bin
     sshd_bin="$(find_sshd_bin)"
-    local had_dropin=0 had_ca=0 had_principals=0
+    local had_dropin=0 had_ca=0 had_krl=0 had_principals=0
     local backup_dir="$TMP_DIR/ssh-backup"
     mkdir -p "$backup_dir"
 
@@ -460,13 +604,17 @@ do_uninstall() {
       had_ca=1
       $SUDO cp -a "$SSH_CA_PUBKEY_DEST" "$backup_dir/beyond_home_user_ca.pub"
     fi
+    if $SUDO test -f "$SSH_CA_KRL_DEST"; then
+      had_krl=1
+      $SUDO cp -a "$SSH_CA_KRL_DEST" "$backup_dir/beyond_home_revoked.krl"
+    fi
     if $SUDO test -d "$SSH_CA_PRINCIPALS_DIR"; then
       had_principals=1
       $SUDO cp -a "$SSH_CA_PRINCIPALS_DIR" "$backup_dir/auth_principals"
     fi
 
-    if [ "$had_dropin" -eq 1 ] || [ "$had_ca" -eq 1 ] || [ "$had_principals" -eq 1 ]; then
-      $SUDO rm -f "$SSH_CA_DROPIN_PATH" "$SSH_CA_PUBKEY_DEST"
+    if [ "$had_dropin" -eq 1 ] || [ "$had_ca" -eq 1 ] || [ "$had_krl" -eq 1 ] || [ "$had_principals" -eq 1 ]; then
+      $SUDO rm -f "$SSH_CA_DROPIN_PATH" "$SSH_CA_PUBKEY_DEST" "$SSH_CA_KRL_DEST"
       $SUDO rm -rf "$SSH_CA_PRINCIPALS_DIR"
 
       if [ -n "$sshd_bin" ]; then
@@ -478,6 +626,9 @@ do_uninstall() {
           if [ "$had_ca" -eq 1 ]; then
             $SUDO cp -a "$backup_dir/beyond_home_user_ca.pub" "$SSH_CA_PUBKEY_DEST"
           fi
+          if [ "$had_krl" -eq 1 ]; then
+            $SUDO cp -a "$backup_dir/beyond_home_revoked.krl" "$SSH_CA_KRL_DEST"
+          fi
           if [ "$had_principals" -eq 1 ]; then
             $SUDO rm -rf "$SSH_CA_PRINCIPALS_DIR"
             $SUDO cp -a "$backup_dir/auth_principals" "$SSH_CA_PRINCIPALS_DIR"
@@ -486,7 +637,7 @@ do_uninstall() {
         fi
         reload_sshd
       fi
-      log "Purged OpenSSH User CA configuration (${SSH_CA_DROPIN_PATH}, ${SSH_CA_PUBKEY_DEST}, ${SSH_CA_PRINCIPALS_DIR})"
+      log "Purged OpenSSH User CA configuration (${SSH_CA_DROPIN_PATH}, ${SSH_CA_PUBKEY_DEST}, ${SSH_CA_KRL_DEST}, ${SSH_CA_PRINCIPALS_DIR})"
     else
       log "No OpenSSH User CA files found to purge."
     fi
@@ -556,12 +707,7 @@ resolve_idp_url() {
     url="${url%/}"
   done
 
-  case "$url" in
-    http://*|https://*) ;;
-    *)
-      die "--idp-url must start with http:// or https:// (got '${url}')"
-      ;;
-  esac
+  validate_idp_url "$url"
   printf '%s' "$url"
 }
 
@@ -569,7 +715,9 @@ if [ -z "$ROUTER_NAME" ]; then
   ROUTER_NAME="$(hostname -s 2>/dev/null || hostname)"
 fi
 ROUTER_NAME="$(trim_value "$ROUTER_NAME")"
-[ -n "$ROUTER_NAME" ] || die "Could not determine hostname; pass --router-name."
+if [ -z "$ROUTER_NAME" ] || ! [[ "$ROUTER_NAME" =~ ^[a-zA-Z0-9._-]{1,64}$ ]]; then
+  die "Invalid hostname '${ROUTER_NAME}'; pass --router-name."
+fi
 
 # Resolve existing SSH_AGENT_ID / SSH_AGENT_TOKEN without exposing secrets in argv/ps output
 read_env_var() {
@@ -697,6 +845,17 @@ setup_ssh_ca() {
   fi
   printf '%s\n' "$ca_line" > "$ca_tmp"
 
+  if command -v ssh-keygen >/dev/null 2>&1; then
+    local ca_fp
+    ca_fp="$(ssh-keygen -lf "$ca_tmp" | awk '{print $2}')"
+    log "SSH User CA fingerprint: ${ca_fp}"
+    if [ -n "$CA_FINGERPRINT" ] && [ "$ca_fp" != "$CA_FINGERPRINT" ]; then
+      die "CA fingerprint mismatch: expected ${CA_FINGERPRINT}, got ${ca_fp}"
+    fi
+  elif [ -n "$CA_FINGERPRINT" ]; then
+    die "ssh-keygen is required to verify --ca-fingerprint."
+  fi
+
   $SUDO test -f /etc/ssh/sshd_config || die "/etc/ssh/sshd_config not found; re-run with --no-ssh-ca."
 
   if ! $SUDO grep -iEq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' /etc/ssh/sshd_config; then
@@ -745,9 +904,9 @@ setup_ssh_ca() {
     fi
 
     if [ -n "$AGENT_ID" ]; then
-      # Strip stale bh-agent.* entries while preserving all unrelated principal lines
-      if $SUDO grep -Eq '^bh-agent\.[a-z0-9]+\.' "$pfile" 2>/dev/null; then
-        $SUDO grep -Ev '^bh-agent\.[a-z0-9]+\.' "$pfile" > "$TMP_DIR/pfile.clean" || true
+      # Strip stale bh-agent.* entries and legacy global shared-token principals
+      if $SUDO grep -Eq '^(bh-agent\.[a-z0-9]+\.|j7n-ssh-root$|j7n-ssh-admins$)' "$pfile" 2>/dev/null; then
+        $SUDO grep -Ev '^(bh-agent\.[a-z0-9]+\.|j7n-ssh-root$|j7n-ssh-admins$)' "$pfile" > "$TMP_DIR/pfile.clean" || true
         $SUDO install -m 0644 -o root -g root "$TMP_DIR/pfile.clean" "$pfile"
       fi
       local scoped_principal="bh-agent.${AGENT_ID}.${u}"
@@ -776,6 +935,20 @@ setup_ssh_ca() {
   done
   IFS="$IFS_SAVED"
 
+  # Strip legacy global principals from root/ubuntu even if not in linked allowed list
+  if [ -n "$AGENT_ID" ]; then
+    local legacy_user lpfile
+    for legacy_user in root ubuntu; do
+      lpfile="${SSH_CA_PRINCIPALS_DIR}/${legacy_user}"
+      if $SUDO test -f "$lpfile" && $SUDO grep -Eq '^(j7n-ssh-root|j7n-ssh-admins)$' "$lpfile" 2>/dev/null; then
+        $SUDO grep -Ev '^(j7n-ssh-root|j7n-ssh-admins)$' "$lpfile" > "$TMP_DIR/pfile.clean" || true
+        $SUDO install -m 0644 -o root -g root "$TMP_DIR/pfile.clean" "$lpfile"
+      fi
+    done
+  fi
+
+  sync_krl_once
+
   local had_prev_dropin=0
   if $SUDO test -f "$SSH_CA_DROPIN_PATH"; then
     had_prev_dropin=1
@@ -790,6 +963,7 @@ setup_ssh_ca() {
 PubkeyAuthentication yes
 TrustedUserCAKeys /etc/ssh/beyond_home_user_ca.pub
 AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u
+RevokedKeys /etc/ssh/beyond_home_revoked.krl
 EOF
 
   local used_principals_cmd=0
@@ -824,7 +998,84 @@ EOF
   fi
 
   reload_sshd
+  write_krl_sync_units
   log "Configured OpenSSH User CA trust (${SSH_CA_DROPIN_PATH})."
+}
+
+sync_krl_once() {
+  local krl_tmp="$TMP_DIR/revoked.krl"
+  log "Fetching OpenSSH revocation list (KRL) from ${IDP_URL}/api/ssh/revoked.krl..."
+  download_file "${IDP_URL}/api/ssh/revoked.krl" "$krl_tmp"
+  local magic_hex
+  magic_hex="$(head -c 8 "$krl_tmp" | od -An -tx1 | tr -d ' \n')"
+  if [ "$magic_hex" != "5353484b524c0a00" ]; then
+    die "Downloaded KRL failed SSHKRL magic header check (got '${magic_hex}')."
+  fi
+  $SUDO install -m 0644 -o root -g root "$krl_tmp" "${SSH_CA_KRL_DEST}.tmp.$$"
+  $SUDO mv -f "${SSH_CA_KRL_DEST}.tmp.$$" "$SSH_CA_KRL_DEST"
+  log "Updated ${SSH_CA_KRL_DEST}."
+}
+
+write_krl_sync_units() {
+  local krl_url="${IDP_URL}/api/ssh/revoked.krl"
+  local helper_tmp="$TMP_DIR/${SERVICE_NAME}-krl-sync"
+  local svc_tmp="$TMP_DIR/${SERVICE_NAME}-krl-sync.service"
+  local timer_tmp="$TMP_DIR/${SERVICE_NAME}-krl-sync.timer"
+  local proto_flag="=https"
+  if [[ "$IDP_URL" == http://* ]]; then
+    proto_flag="=http,https"
+  fi
+  {
+    printf '%s\n' '#!/usr/bin/env bash'
+    printf 'KRL_URL=%q\n' "$krl_url"
+    printf 'KRL_DEST=%q\n' "$SSH_CA_KRL_DEST"
+    printf 'PROTO_FLAG=%q\n' "$proto_flag"
+    cat <<'EOF'
+set -euo pipefail
+tmp="$(mktemp /etc/ssh/.beyond_home_krl.XXXXXX)"
+trap 'rm -f "$tmp"' EXIT
+curl -fsS --max-redirs 0 --proto "$PROTO_FLAG" "$KRL_URL" -o "$tmp"
+magic_hex="$(head -c 8 "$tmp" | od -An -tx1 | tr -d ' \n')"
+if [ "$magic_hex" != "5353484b524c0a00" ]; then
+  echo "Invalid KRL magic header: ${magic_hex}" >&2
+  exit 1
+fi
+chmod 0644 "$tmp"
+mv -f "$tmp" "$KRL_DEST"
+EOF
+  } > "$helper_tmp"
+  cat <<EOF > "$svc_tmp"
+[Unit]
+Description=Sync Beyond-Home OpenSSH KRL revocation list
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${KRL_SYNC_HELPER_PATH}
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+EOF
+  cat <<EOF > "$timer_tmp"
+[Unit]
+Description=Periodic sync for Beyond-Home OpenSSH KRL revocation list
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  $SUDO install -m 0755 -o root -g root "$helper_tmp" "$KRL_SYNC_HELPER_PATH"
+  $SUDO install -m 0644 -o root -g root "$svc_tmp" "$KRL_SYNC_SERVICE_PATH"
+  $SUDO install -m 0644 -o root -g root "$timer_tmp" "$KRL_SYNC_TIMER_PATH"
+  $SUDO systemctl daemon-reload
+  $SUDO systemctl enable --now "${SERVICE_NAME}-krl-sync.timer" >/dev/null
+  log "Enabled periodic KRL sync timer (${SERVICE_NAME}-krl-sync.timer)."
 }
 
 acquire_binary() {
@@ -969,6 +1220,27 @@ EOF
 KillMode=process
 Restart=on-failure
 RestartSec=3
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=
+LimitNOFILE=4096
+EOF
+    if ! (command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --container --quiet 2>/dev/null); then
+      cat <<'EOF'
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+EOF
+    fi
+    cat <<'EOF'
 
 [Install]
 WantedBy=multi-user.target
@@ -1009,10 +1281,13 @@ verify_service() {
   local endpoint probe_host probe_port
   endpoint="$(parse_probe_endpoint "$LISTEN_ADDR")"
   read -r probe_host probe_port <<< "$endpoint"
+  if ! [[ "$probe_host" =~ ^[a-zA-Z0-9.:-]+$ ]] || ! [[ "$probe_port" =~ ^[0-9]{1,5}$ ]] || [ "$((10#$probe_port))" -lt 1 ] || [ "$((10#$probe_port))" -gt 65535 ]; then
+    die "Invalid probe endpoint '${probe_host}:${probe_port}'."
+  fi
 
   local banner="" attempt=1
   while [ "$attempt" -le 10 ]; do
-    banner="$(bash -c "exec 3<>/dev/tcp/${probe_host}/${probe_port} && IFS= read -r -t 3 line <&3 && printf '%s' \"\${line//\$'\r'/}\"" 2>/dev/null || true)"
+    banner="$(timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2" && IFS= read -r -t 3 line <&3 && printf "%s" "${line//$'\''\r'\''/}"' _ "$probe_host" "$probe_port" 2>/dev/null || true)"
     if [[ "$banner" == SSH-2.0-* ]]; then
       log "Verified ${SERVICE_NAME}.service is active and serving '${banner}' on ${probe_host}:${probe_port}."
       return 0
@@ -1047,6 +1322,9 @@ fi
 if [ "$FORCE_LINK" -eq 0 ] && [ -n "$RESOLVED_TOKEN" ]; then
   if [ "$HAS_NON_INTERACTIVE_TOKEN" -eq 0 ]; then
     AGENT_ID="$(read_env_var "SSH_AGENT_ID")"
+  fi
+  if [ -z "$AGENT_ID" ]; then
+    warn "Using legacy global shared-token mode. Per-host interactive agent linking (--link) is strongly recommended."
   fi
   write_agent_env "$RESOLVED_TOKEN" "$AGENT_ID" "$ALLOWED_USERS"
 else

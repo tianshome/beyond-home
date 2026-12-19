@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"beyond-home-ssh-agent/internal/linking"
 	"beyond-home-ssh-agent/internal/qr"
 
 	"golang.org/x/crypto/ssh"
@@ -33,10 +34,13 @@ const (
 	DefaultAllowedUsers      = "root,ubuntu"
 	DefaultHostKeyPaths      = "/etc/ssh/ssh_host_ed25519_key,/etc/ssh/ssh_host_ecdsa_key,/etc/ssh/ssh_host_rsa_key"
 	DefaultMaxConcurrentAuth = 32
+	DefaultMaxConnections    = 256
 	DefaultPerPrefixPerMin   = 8
 	DefaultMaxPendingPrefix  = 3
 	DefaultPollWaitMs        = 20000
 	maxBufferedSetupReqs     = 64
+	maxBufferedSetupBytes    = 64 * 1024
+	maxWindowChangeBytes     = 256
 	maxDeferredChannels      = 16
 	preAuthDeadline          = 15 * time.Second
 	keepaliveInterval        = 10 * time.Second
@@ -51,6 +55,7 @@ type Config struct {
 	AllowedUsers      []string
 	HostKeyPaths      []string
 	MaxConcurrentAuth int
+	MaxConnections    int
 	PerPrefixPerMin   int
 	MaxPendingPrefix  int
 	PollWaitMs        int
@@ -67,6 +72,7 @@ type Gateway struct {
 	httpClient    *http.Client
 	logger        *log.Logger
 	authSem       chan struct{}
+	connSem       chan struct{}
 	limiter       *prefixLimiter
 }
 
@@ -165,7 +171,11 @@ func New(cfg Config) (*Gateway, error) {
 	if cfg.IdpBaseURL == "" {
 		cfg.IdpBaseURL = DefaultIdpBaseURL
 	}
-	cfg.IdpBaseURL = strings.TrimRight(cfg.IdpBaseURL, "/")
+	validatedIdpURL, err := linking.ValidateIdpBaseURL(cfg.IdpBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	cfg.IdpBaseURL = validatedIdpURL
 	if cfg.RouterName == "" {
 		hn, err := os.Hostname()
 		if err != nil || hn == "" {
@@ -184,6 +194,9 @@ func New(cfg Config) (*Gateway, error) {
 	}
 	if cfg.MaxConcurrentAuth <= 0 {
 		cfg.MaxConcurrentAuth = DefaultMaxConcurrentAuth
+	}
+	if cfg.MaxConnections <= 0 {
+		cfg.MaxConnections = DefaultMaxConnections
 	}
 	if cfg.PerPrefixPerMin <= 0 {
 		cfg.PerPrefixPerMin = DefaultPerPrefixPerMin
@@ -250,15 +263,7 @@ func New(cfg Config) (*Gateway, error) {
 
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{
-			Timeout: 30 * time.Second,
-			Transport: &http.Transport{
-				Proxy:               http.ProxyFromEnvironment,
-				MaxIdleConns:        32,
-				MaxIdleConnsPerHost: 16,
-				IdleConnTimeout:     60 * time.Second,
-			},
-		}
+		httpClient = linking.NewHardenedHTTPClient(30*time.Second, 32, 16)
 	}
 
 	return &Gateway{
@@ -270,6 +275,7 @@ func New(cfg Config) (*Gateway, error) {
 		httpClient:   httpClient,
 		logger:       logger,
 		authSem:      make(chan struct{}, cfg.MaxConcurrentAuth),
+		connSem:      make(chan struct{}, cfg.MaxConnections),
 		limiter:      newPrefixLimiter(cfg.PerPrefixPerMin, cfg.MaxPendingPrefix),
 	}, nil
 }
@@ -293,21 +299,42 @@ func (g *Gateway) Serve(ctx context.Context, ln net.Listener) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
+	backoff := 5 * time.Millisecond
+	const maxBackoff = time.Second
+
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				continue
+			g.logger.Printf("accept error (retrying in %v): %v", backoff, err)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
 			}
-			return err
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
 		}
+		backoff = 5 * time.Millisecond
+
+		select {
+		case g.connSem <- struct{}{}:
+		default:
+			_ = conn.Close()
+			continue
+		}
+
 		wg.Add(1)
 		go func(c net.Conn) {
 			defer wg.Done()
+			defer func() { <-g.connSem }()
 			g.handleConn(ctx, c)
 		}(conn)
 	}
@@ -400,9 +427,9 @@ func (g *Gateway) idpDisplayName() string {
 		return "IdP"
 	}
 	if u, err := url.Parse(raw); err == nil && u.Host != "" {
-		return u.Host
+		return linking.SanitizeTerminalText(u.Host)
 	}
-	return raw
+	return linking.SanitizeTerminalText(raw)
 }
 
 func (g *Gateway) isUserAllowed(targetUser string) bool {
@@ -642,11 +669,12 @@ func (g *Gateway) handleCaptiveSession(
 	}()
 
 	var (
-		hasPty          bool
-		termName        string
-		setupReqs       []bufferedReq
-		latestWinChange *bufferedReq
-		triggerReq      *ssh.Request
+		hasPty             bool
+		termName           string
+		setupReqs          []bufferedReq
+		bufferedSetupBytes int
+		latestWinChange    *bufferedReq
+		triggerReq         *ssh.Request
 	)
 
 	for req := range downChReqs {
@@ -659,20 +687,24 @@ func (g *Gateway) handleCaptiveSession(
 			if err := ssh.Unmarshal(req.Payload, &msg); err == nil {
 				termName = msg.Term
 			}
-			if len(setupReqs) < maxBufferedSetupReqs {
+			if len(setupReqs) < maxBufferedSetupReqs && bufferedSetupBytes+len(req.Payload) <= maxBufferedSetupBytes {
 				setupReqs = append(setupReqs, bufferedReq{typ: req.Type, payload: clonePayload(req.Payload)})
+				bufferedSetupBytes += len(req.Payload)
 			}
 			if req.WantReply {
 				_ = req.Reply(true, nil)
 			}
 		case "window-change":
-			latestWinChange = &bufferedReq{typ: req.Type, payload: clonePayload(req.Payload)}
+			if len(req.Payload) <= maxWindowChangeBytes {
+				latestWinChange = &bufferedReq{typ: req.Type, payload: clonePayload(req.Payload)}
+			}
 			if req.WantReply {
 				_ = req.Reply(true, nil)
 			}
 		case "env", "auth-agent-req@openssh.com", "x11-req":
-			if len(setupReqs) < maxBufferedSetupReqs {
+			if len(setupReqs) < maxBufferedSetupReqs && bufferedSetupBytes+len(req.Payload) <= maxBufferedSetupBytes {
 				setupReqs = append(setupReqs, bufferedReq{typ: req.Type, payload: clonePayload(req.Payload)})
+				bufferedSetupBytes += len(req.Payload)
 			}
 			if req.WantReply {
 				_ = req.Reply(true, nil)
@@ -799,7 +831,7 @@ func (g *Gateway) handleCaptiveSession(
 		g.logger.Printf("session create failed router=%s user=%s ip=%s status=%d err=%v",
 			g.cfg.RouterName, targetUser, clientIP, status, err)
 		if err == nil && (status == http.StatusForbidden || status == http.StatusUnauthorized || status == http.StatusBadRequest) && strings.TrimSpace(created.Error) != "" {
-			failAndClose(1, fmt.Sprintf("SSH login rejected by %s: %s\n", g.idpDisplayName(), strings.TrimSpace(created.Error)))
+			failAndClose(1, fmt.Sprintf("SSH login rejected by %s: %s\n", g.idpDisplayName(), linking.SanitizeTerminalText(strings.TrimSpace(created.Error))))
 			return
 		}
 		failAndClose(1, fmt.Sprintf("Unable to contact %s to start SSH approval.\n", g.idpDisplayName()))
@@ -812,12 +844,17 @@ func (g *Gateway) handleCaptiveSession(
 	}
 	_ = rawConn.SetDeadline(time.Now().Add(time.Duration(expiresIn+15) * time.Second))
 
+	safeCode := linking.SanitizeTerminalText(created.Code)
+	safeURL := linking.SanitizeTerminalText(created.URL)
+	safeRouter := linking.SanitizeTerminalText(g.cfg.RouterName)
+	safeUser := linking.SanitizeTerminalText(targetUser)
+
 	g.logger.Printf("session started router=%s user=%s ip=%s code=%s pty=%t client=%q",
-		g.cfg.RouterName, targetUser, clientIP, created.Code, hasPty, clientVersion)
+		safeRouter, safeUser, clientIP, safeCode, hasPty, linking.SanitizeTerminalText(clientVersion))
 
 	var prompt strings.Builder
-	fmt.Fprintf(&prompt, "\nAuthenticate this SSH session (%s@%s):\n\n", targetUser, g.cfg.RouterName)
-	if qrBlock, qrErr := qr.RenderANSI(created.URL, "  ", lineEnd, ansiColor); qrErr == nil {
+	fmt.Fprintf(&prompt, "\nAuthenticate this SSH session (%s@%s):\n\n", safeUser, safeRouter)
+	if qrBlock, qrErr := qr.RenderANSI(safeURL, "  ", lineEnd, ansiColor); qrErr == nil {
 		if hasPty {
 			_, _ = io.WriteString(downCh, strings.ReplaceAll(prompt.String(), "\n", "\r\n"))
 			_, _ = io.WriteString(downCh, qrBlock)
@@ -827,13 +864,13 @@ func (g *Gateway) handleCaptiveSession(
 		}
 		prompt.Reset()
 	} else {
-		g.logger.Printf("warning: failed to render ANSI QR router=%s code=%s err=%v", g.cfg.RouterName, created.Code, qrErr)
+		g.logger.Printf("warning: failed to render ANSI QR router=%s code=%s err=%v", safeRouter, safeCode, qrErr)
 	}
 	waitHint := "Waiting for browser approval...\n"
 	if hasPty {
 		waitHint = "Waiting for browser approval... (Ctrl+C to cancel)\n"
 	}
-	fmt.Fprintf(&prompt, "\n  %s\n\nCode: %s (expires in %ds)\n%s", created.URL, created.Code, expiresIn, waitHint)
+	fmt.Fprintf(&prompt, "\n  %s\n\nCode: %s (expires in %ds)\n%s", safeURL, safeCode, expiresIn, waitHint)
 	writeNotice(prompt.String())
 
 	keepaliveStop := make(chan struct{})
@@ -918,7 +955,9 @@ func (g *Gateway) handleCaptiveSession(
 				upCh := ptyState.upCh
 				if !handedOff {
 					if req.Type == "window-change" {
-						ptyState.latestWinChange = &bufferedReq{typ: req.Type, payload: clonePayload(req.Payload)}
+						if len(req.Payload) <= maxWindowChangeBytes {
+							ptyState.latestWinChange = &bufferedReq{typ: req.Type, payload: clonePayload(req.Payload)}
+						}
 						ptyState.mu.Unlock()
 						if req.WantReply {
 							_ = req.Reply(true, nil)
@@ -983,7 +1022,7 @@ func (g *Gateway) handleCaptiveSession(
 			break
 		}
 		if wStatus != http.StatusOK {
-			g.logger.Printf("wait bad status router=%s code=%s status=%d err=%s", g.cfg.RouterName, created.Code, wStatus, wr.Error)
+			g.logger.Printf("wait bad status router=%s code=%s status=%d err=%s", safeRouter, safeCode, wStatus, linking.SanitizeTerminalText(wr.Error))
 			endReason = "invalid_session"
 			break
 		}
@@ -1124,7 +1163,8 @@ func (g *Gateway) handleCaptiveSession(
 		return
 	}
 
-	writeNotice(fmt.Sprintf("  Authenticated as %s (cert #%d)\n", approved.Email, approved.Serial))
+	safeEmail := linking.SanitizeTerminalText(approved.Email)
+	writeNotice(fmt.Sprintf("  Authenticated as %s (cert #%d)\n", safeEmail, approved.Serial))
 
 	state.mu.Lock()
 	state.upConn = upConn

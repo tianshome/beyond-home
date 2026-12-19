@@ -45,6 +45,7 @@ func main() {
 	allowedUsers := flag.String("allowed-users", gateway.DefaultAllowedUsers, "Comma-separated list of permitted login accounts")
 	hostKeys := flag.String("host-keys", gateway.DefaultHostKeyPaths, "Comma-separated list of SSH host private key paths")
 	maxConcurrentAuth := flag.Int("max-concurrent-auth", gateway.DefaultMaxConcurrentAuth, "Max simultaneous pending authentications")
+	maxConnections := flag.Int("max-connections", gateway.DefaultMaxConnections, "Max simultaneous TCP connections")
 	perPrefixPerMin := flag.Int("rate-limit-per-min", gateway.DefaultPerPrefixPerMin, "Max auth attempts per minute per IP/prefix")
 	maxPendingPrefix := flag.Int("max-pending-per-prefix", gateway.DefaultMaxPendingPrefix, "Max simultaneous pending approvals per IP/prefix")
 	flag.Parse()
@@ -112,6 +113,7 @@ func main() {
 		AllowedUsers:      strings.Split(*allowedUsers, ","),
 		HostKeyPaths:      strings.Split(*hostKeys, ","),
 		MaxConcurrentAuth: *maxConcurrentAuth,
+		MaxConnections:    *maxConnections,
 		PerPrefixPerMin:   *perPrefixPerMin,
 		MaxPendingPrefix:  *maxPendingPrefix,
 		Logger:            logger,

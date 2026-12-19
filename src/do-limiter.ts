@@ -33,6 +33,7 @@ type SshSessionRow = {
   client_version: string;
   public_key: string;
   agent_id: string | null;
+  agent_ip: string | null;
   status: "pending" | "approved" | "denied" | "consumed";
   result_json: string | null;
   created_at: number;
@@ -92,6 +93,7 @@ export class AuthCoordinator extends DurableObject<Env> {
         client_version TEXT NOT NULL,
         public_key TEXT NOT NULL,
         agent_id TEXT,
+        agent_ip TEXT,
         status TEXT NOT NULL,
         result_json TEXT,
         created_at INTEGER NOT NULL,
@@ -114,6 +116,9 @@ export class AuthCoordinator extends DurableObject<Env> {
     const cols = sql.exec<{ name: string }>("PRAGMA table_info(ssh_sessions)").toArray();
     if (!cols.some((col) => col.name === "agent_id")) {
       sql.exec("ALTER TABLE ssh_sessions ADD COLUMN agent_id TEXT");
+    }
+    if (!cols.some((col) => col.name === "agent_ip")) {
+      sql.exec("ALTER TABLE ssh_sessions ADD COLUMN agent_ip TEXT");
     }
     return true;
   }
@@ -277,8 +282,8 @@ export class AuthCoordinator extends DurableObject<Env> {
     sql.exec(
       `INSERT OR REPLACE INTO ssh_sessions (
         code, poll_token_hash, router_name, target_user, client_ip, client_version,
-        public_key, agent_id, status, result_json, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
+        public_key, agent_id, agent_ip, status, result_json, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
       input.code,
       input.pollTokenHash,
       input.routerName,
@@ -287,6 +292,7 @@ export class AuthCoordinator extends DurableObject<Env> {
       input.clientVersion,
       input.publicKey,
       input.agentId ?? null,
+      input.agentIp ?? null,
       now,
       now + input.ttlMs,
     );
@@ -308,6 +314,7 @@ export class AuthCoordinator extends DurableObject<Env> {
       clientVersion: row.client_version,
       publicKey: row.public_key,
       agentId: row.agent_id ?? null,
+      agentIp: row.agent_ip ?? null,
       status: row.expires_at <= now ? "expired" : row.status,
       createdAt: row.created_at,
       expiresAt: row.expires_at,
@@ -347,11 +354,16 @@ export class AuthCoordinator extends DurableObject<Env> {
     if (row.status === "denied") return { status: "denied" };
     if (row.status === "consumed") return { status: "not_found" };
     if (row.status === "approved") {
-      this.ctx.storage.sql.exec(
-        "UPDATE ssh_sessions SET status = 'consumed', result_json = NULL WHERE code = ? AND status = 'approved'",
-        row.code,
-      );
-      return { status: "approved", resultJson: row.result_json };
+      const claimed = this.ctx.storage.sql
+        .exec<{ result_json: string | null }>(
+          "UPDATE ssh_sessions SET status = 'consumed', result_json = NULL WHERE code = ? AND status = 'approved' RETURNING result_json",
+          row.code,
+        )
+        .toArray()[0];
+      if (!claimed) {
+        return { status: "not_found" };
+      }
+      return { status: "approved", resultJson: claimed.result_json };
     }
     return { status: "pending" };
   }
@@ -374,7 +386,8 @@ export class AuthCoordinator extends DurableObject<Env> {
       return { status: "unauthorized" };
     }
     const now = Date.now();
-    const initialState = this.inspectSshWaitRow(initial, now);
+    const freshAfterAuth = readRow();
+    const initialState = this.inspectSshWaitRow(freshAfterAuth, now);
     if (initialState.status !== "pending") {
       return initialState;
     }
@@ -382,7 +395,7 @@ export class AuthCoordinator extends DurableObject<Env> {
     const clampedWaitMs = Math.min(
       Math.max(Math.floor(Number.isFinite(waitMs) ? waitMs : 0), 0),
       20_000,
-      Math.max(0, initial.expires_at - now),
+      Math.max(0, (freshAfterAuth?.expires_at ?? initial.expires_at) - now),
     );
     if (clampedWaitMs > 0) {
       await new Promise<void>((resolve) => {
@@ -495,11 +508,16 @@ export class AuthCoordinator extends DurableObject<Env> {
     if (row.status === "denied") return { status: "denied" };
     if (row.status === "consumed") return { status: "not_found" };
     if (row.status === "approved") {
-      this.ctx.storage.sql.exec(
-        "UPDATE ssh_link_sessions SET status = 'consumed', result_json = NULL WHERE code = ? AND status = 'approved'",
-        row.code,
-      );
-      return { status: "approved", resultJson: row.result_json };
+      const claimed = this.ctx.storage.sql
+        .exec<{ result_json: string | null }>(
+          "UPDATE ssh_link_sessions SET status = 'consumed', result_json = NULL WHERE code = ? AND status = 'approved' RETURNING result_json",
+          row.code,
+        )
+        .toArray()[0];
+      if (!claimed) {
+        return { status: "not_found" };
+      }
+      return { status: "approved", resultJson: claimed.result_json };
     }
     return { status: "pending" };
   }
@@ -522,7 +540,8 @@ export class AuthCoordinator extends DurableObject<Env> {
       return { status: "unauthorized" };
     }
     const now = Date.now();
-    const initialState = this.inspectSshLinkWaitRow(initial, now);
+    const freshAfterAuth = readRow();
+    const initialState = this.inspectSshLinkWaitRow(freshAfterAuth, now);
     if (initialState.status !== "pending") {
       return initialState;
     }
@@ -530,7 +549,7 @@ export class AuthCoordinator extends DurableObject<Env> {
     const clampedWaitMs = Math.min(
       Math.max(Math.floor(Number.isFinite(waitMs) ? waitMs : 0), 0),
       20_000,
-      Math.max(0, initial.expires_at - now),
+      Math.max(0, (freshAfterAuth?.expires_at ?? initial.expires_at) - now),
     );
     if (clampedWaitMs > 0) {
       await new Promise<void>((resolve) => {

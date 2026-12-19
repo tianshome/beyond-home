@@ -23,7 +23,23 @@ import {
   writeAuditLog,
 } from "./db.ts";
 import { encodeDeviceCode, generateDeviceUserCode, normalizeUserCode } from "./ssh-ca.ts";
-import type { AccessTokenRow, AuthCodePayload, Env, SessionRow, UserRow } from "./types.ts";
+import type { AccessTokenRow, AuthCodePayload, Env, OidcClientRow, SessionRow, UserRow } from "./types.ts";
+
+export const SUPPORTED_OIDC_SCOPES = ["openid", "email", "profile", "groups", "ssh:sign"] as const;
+export const DEFAULT_CLIENT_ALLOWED_SCOPES = ["openid", "email", "profile", "groups"] as const;
+const SUPPORTED_SCOPE_SET = new Set<string>(SUPPORTED_OIDC_SCOPES);
+
+export function resolveClientAllowedScopes(client: OidcClientRow): Set<string> {
+  const parsed = parseJsonStringArray(client.allowed_scopes_json);
+  const source = parsed.length > 0 ? parsed : DEFAULT_CLIENT_ALLOWED_SCOPES;
+  const out = new Set<string>();
+  for (const scope of source) {
+    if (SUPPORTED_SCOPE_SET.has(scope)) {
+      out.add(scope);
+    }
+  }
+  return out;
+}
 
 export const AUTH_CODE_TTL_MS = 60_000;
 export const ID_TOKEN_TTL_SECONDS = 3600;
@@ -150,9 +166,22 @@ export async function validateAuthorizeRequest(
     return makeRedirectError("unsupported_response_type", "Only response_type=code is supported.");
   }
 
-  const scopes = scope.split(/\s+/).filter(Boolean);
+  const scopes = Array.from(new Set(scope.split(/\s+/).filter(Boolean)));
   if (!scopes.includes("openid")) {
     return makeRedirectError("invalid_scope", "The scope parameter must include openid.");
+  }
+  if (scopes.includes("ssh:sign")) {
+    return makeRedirectError(
+      "invalid_scope",
+      "The ssh:sign scope requires the RFC 8628 device authorization flow.",
+    );
+  }
+  const clientAllowed = resolveClientAllowedScopes(client);
+  if (scopes.some((s) => !SUPPORTED_SCOPE_SET.has(s) || !clientAllowed.has(s))) {
+    return makeRedirectError(
+      "invalid_scope",
+      "One or more requested scopes are not allowed for this client.",
+    );
   }
 
   const requiresPkce = client.require_pkce === 1;
@@ -451,10 +480,14 @@ export async function handleDeviceAuthorization(
     };
   }
 
-  const allowedScopes = new Set(["openid", "email", "profile", "groups", "ssh:sign"]);
-  const rawScope = form.get("scope")?.trim() || "openid email profile groups ssh:sign";
+  const clientAllowed = resolveClientAllowedScopes(client);
+  const defaultScope = SUPPORTED_OIDC_SCOPES.filter((s) => clientAllowed.has(s)).join(" ");
+  const rawScope = form.get("scope")?.trim() || defaultScope;
   const scopes = Array.from(new Set(rawScope.split(/\s+/).filter(Boolean)));
-  if (!scopes.includes("openid") || scopes.some((s) => !allowedScopes.has(s))) {
+  if (
+    !scopes.includes("openid") ||
+    scopes.some((s) => !SUPPORTED_SCOPE_SET.has(s) || !clientAllowed.has(s))
+  ) {
     return {
       status: 400,
       body: { error: "invalid_scope", error_description: "Invalid requested scope." },

@@ -165,7 +165,8 @@ async function createTestHarness() {
   const schema2 = readFileSync(new URL("../migrations/0002_ssh_ca.sql", import.meta.url), "utf8");
   const schema3 = readFileSync(new URL("../migrations/0003_one_time_codes.sql", import.meta.url), "utf8");
   const schema4 = readFileSync(new URL("../migrations/0004_ssh_agents.sql", import.meta.url), "utf8");
-  const db = new SqliteD1Mock(`${schema1}\n${schema2}\n${schema3}\n${schema4}`);
+  const schema5 = readFileSync(new URL("../migrations/0005_security_hardening.sql", import.meta.url), "utf8");
+  const db = new SqliteD1Mock(`${schema1}\n${schema2}\n${schema3}\n${schema4}\n${schema5}`);
   const coord = new MemoryCoordinatorNamespace();
   const kp = await crypto.subtle.generateKey(
     { name: "ECDSA", namedCurve: "P-256" },
@@ -715,5 +716,177 @@ describe("OIDC 1.0 + Auth + Admin E2E", () => {
       statuses.push(res.status);
     }
     assert.deepEqual(statuses, [401, 401, 401, 401, 401, 429]);
+  });
+
+  it("blocks ssh:sign on /oauth2/authorize, groups IPv6 /64, avoids remote TOTP lockout, and protects u2f/options", async () => {
+    const { db, env, adminToken } = await createTestHarness();
+    const redirectUri = "https://access.example.test/cdn-cgi/access/callback";
+    await worker.fetch(
+      new Request("https://auth.example.org/api/admin/clients", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clientId: "web-client",
+          name: "Web App",
+          redirectUris: [redirectUri],
+          clientSecret: "super-secret-client-value-1234",
+        }),
+      }),
+      env,
+    );
+
+    // 1. ssh:sign must be rejected on /oauth2/authorize even for valid client
+    const sshScopeRes = await worker.fetch(
+      new Request(
+        `https://auth.example.org/oauth2/authorize?client_id=web-client&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${encodeURIComponent("openid ssh:sign")}&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256`,
+      ),
+      env,
+    );
+    assert.equal(sshScopeRes.status, 302);
+    assert.ok((sshScopeRes.headers.get("Location") ?? "").includes("error=invalid_scope"));
+
+    // 2. Seed user with password + TOTP
+    const password = "CorrectHorseBattery!2026";
+    const totpSecretBytes = new TextEncoder().encode("12345678901234567890");
+    const totpEnc = await encryptSecret(base32Encode(totpSecretBytes), env.SSO_ENCRYPTION_KEY);
+    const nowIso = new Date().toISOString();
+    await db
+      .prepare(
+        "INSERT INTO users (id, email, username, display_name, password_hash, totp_secret_enc, totp_enabled, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, 'active', ?, ?)",
+      )
+      .bind("u-sec-1", "alice@j7n.moe", "alice", "Alice", await hashPassword(password), totpEnc, nowIso, nowIso)
+      .run();
+
+    const page = await worker.fetch(new Request("https://auth.example.org/login"), env);
+    const jar = mergeCookies({}, page);
+    const csrf = jar["__Host-csrf"] ?? "";
+
+    // 3. Attacker on IPv6 2001:db8:1:2::1..6 shares /64 bucket and gets 429 on 6th attempt
+    for (let i = 0; i < 6; i++) {
+      const res = await worker.fetch(
+        new Request("https://auth.example.org/api/auth/totp/verify", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrf,
+            "cf-connecting-ip": `2001:db8:1:2::${i + 1}`,
+            Cookie: cookieHeader(jar),
+          },
+          body: JSON.stringify({ identifier: "alice@j7n.moe", password: "WrongPassword!999", code: "000000" }),
+        }),
+        env,
+      );
+      assert.equal(res.status, i < 5 ? 401 : 429);
+    }
+
+    // 4. Legitimate user from another IP can still log in (no remote lockout DoS)
+    const validTotp = await computeTotp(totpSecretBytes, Date.now(), 30, 6, "SHA-1");
+    const victimLogin = await worker.fetch(
+      new Request("https://auth.example.org/api/auth/totp/verify", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf,
+          "cf-connecting-ip": "198.51.100.77",
+          Cookie: cookieHeader(jar),
+        },
+        body: JSON.stringify({ identifier: "alice@j7n.moe", password, code: validTotp }),
+      }),
+      env,
+    );
+    assert.equal(victimLogin.status, 200);
+
+    // 5. /api/auth/u2f/options requires password and returns uniform 401 for unknown user vs wrong password
+    const missingPw = await worker.fetch(
+      new Request("https://auth.example.org/api/auth/u2f/options", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieHeader(jar) },
+        body: JSON.stringify({ identifier: "alice@j7n.moe" }),
+      }),
+      env,
+    );
+    assert.equal(missingPw.status, 400);
+
+    const unknownU2f = await worker.fetch(
+      new Request("https://auth.example.org/api/auth/u2f/options", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieHeader(jar) },
+        body: JSON.stringify({ identifier: "nobody@j7n.moe", password: "wrong" }),
+      }),
+      env,
+    );
+    const wrongPwU2f = await worker.fetch(
+      new Request("https://auth.example.org/api/auth/u2f/options", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieHeader(jar) },
+        body: JSON.stringify({ identifier: "alice@j7n.moe", password: "wrong" }),
+      }),
+      env,
+    );
+    assert.equal(unknownU2f.status, 401);
+    assert.equal(wrongPwU2f.status, 401);
+    assert.deepEqual(await unknownU2f.json(), await wrongPwU2f.json());
+
+    // 6. Stale MFA session cannot call /api/account/totp/begin, /webauthn/register/options, or /otc/create
+    const staleToken = randomToken(32);
+    const nowSec = Math.floor(Date.now() / 1000);
+    await db
+      .prepare(
+        "INSERT INTO sessions (id, token_hash, user_id, purpose, amr_json, auth_time, expires_at, created_at) VALUES (?, ?, ?, 'sso', ?, ?, ?, ?)",
+      )
+      .bind("sess-stale", await sha256Hex(staleToken), "u-sec-1", JSON.stringify(["pwd", "otp"]), nowSec - 7200, nowSec + 3600, nowIso)
+      .run();
+    const staleJar = { "__Host-sso_sess": staleToken, "__Host-csrf": csrf };
+    for (const path of ["/api/account/totp/begin", "/api/account/webauthn/register/options", "/api/account/otc/create"]) {
+      const r = await worker.fetch(
+        new Request(`https://auth.example.org${path}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieHeader(staleJar) },
+          body: JSON.stringify(path.includes("webauthn") ? { kind: "passkey", name: "k" } : {}),
+        }),
+        env,
+      );
+      assert.equal(r.status, 403, `${path} must reject stale MFA session`);
+      const body = (await r.json()) as { reauthUrl?: string };
+      assert.equal(body.reauthUrl, "/login?return_to=%2Faccount");
+    }
+
+    // 7. Oversized JSON body returns 413
+    const bigRes = await worker.fetch(
+      new Request("https://auth.example.org/api/auth/totp/verify", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrf,
+          "cf-connecting-ip": "198.51.100.88",
+          Cookie: cookieHeader(jar),
+        },
+        body: JSON.stringify({ pad: "x".repeat(70_000) }),
+      }),
+      env,
+    );
+    assert.equal(bigRes.status, 413);
+
+    // 8. Password change revokes other sessions and access tokens
+    const freshJar = mergeCookies(jar, victimLogin);
+    await db
+      .prepare(
+        "INSERT INTO access_tokens (id, token_hash, user_id, client_id, scope, amr_json, auth_time, expires_at, created_at) VALUES (?, ?, ?, 'web-client', 'openid', ?, ?, ?, ?)",
+      )
+      .bind("at-1", await sha256Hex("tok-1"), "u-sec-1", JSON.stringify(["pwd", "otp"]), nowSec, nowSec + 3600, nowIso)
+      .run();
+    const pwRes = await worker.fetch(
+      new Request("https://auth.example.org/api/account/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieHeader(freshJar) },
+        body: JSON.stringify({ currentPassword: password, newPassword: "BrandNewPassword!2026" }),
+      }),
+      env,
+    );
+    assert.equal(pwRes.status, 200);
+    const staleStill = await db.prepare("SELECT id FROM sessions WHERE id = 'sess-stale'").first();
+    const tokenStill = await db.prepare("SELECT id FROM access_tokens WHERE id = 'at-1'").first();
+    assert.equal(staleStill, null);
+    assert.equal(tokenStill, null);
   });
 });

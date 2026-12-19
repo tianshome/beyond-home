@@ -19,8 +19,44 @@ import type {
   WebAuthnCredentialRow,
 } from "./types.ts";
 
+export function normalizeRateLimitIp(clientIp: string): string {
+  let raw = (clientIp || "unknown").trim().toLowerCase();
+  if (!raw) return "unknown";
+  // Strip IPv6 brackets and zone IDs (e.g. [fe80::1%eth0])
+  if (raw.startsWith("[") && raw.endsWith("]")) {
+    raw = raw.slice(1, -1);
+  }
+  const zoneIdx = raw.indexOf("%");
+  if (zoneIdx >= 0) {
+    raw = raw.slice(0, zoneIdx);
+  }
+  // IPv4-mapped IPv6 (e.g. ::ffff:203.0.113.1) -> IPv4
+  const mappedMatch = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(raw);
+  if (mappedMatch && mappedMatch[1]) {
+    return mappedMatch[1];
+  }
+  // Canonicalize IPv6 addresses to /64 prefix to prevent trivial /128 rotation bypass
+  if (raw.includes(":")) {
+    const halves = raw.split("::");
+    if (halves.length > 2) return raw;
+    const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+    const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+    const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+    if (missing < 0 || (halves.length === 1 && left.length !== 8)) {
+      return raw;
+    }
+    const groups = [...left, ...Array<string>(missing).fill("0"), ...right];
+    if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) {
+      return raw;
+    }
+    const prefix4 = groups.slice(0, 4).map((g) => g.padStart(4, "0"));
+    return `${prefix4.join(":")}::/64`;
+  }
+  return raw;
+}
+
 export function getIpCoordinator(env: Env, clientIp: string): AuthCoordinatorStub {
-  const normalized = (clientIp || "unknown").trim().toLowerCase();
+  const normalized = normalizeRateLimitIp(clientIp);
   return env.AUTH_COORDINATOR.getByName(`ip:${normalized}`);
 }
 
@@ -200,6 +236,22 @@ export async function deleteSessionByHash(
 
 export async function deleteAllUserSessions(db: D1DatabaseLike, userId: string): Promise<void> {
   await db.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
+}
+
+export async function deleteUserEnrollSessions(db: D1DatabaseLike, userId: string): Promise<number> {
+  const res = await db
+    .prepare("DELETE FROM sessions WHERE user_id = ? AND purpose = 'enroll'")
+    .bind(userId)
+    .run();
+  return res.meta.changes;
+}
+
+export async function deleteUserAccessTokens(db: D1DatabaseLike, userId: string): Promise<number> {
+  const res = await db
+    .prepare("DELETE FROM access_tokens WHERE user_id = ?")
+    .bind(userId)
+    .run();
+  return res.meta.changes;
 }
 
 export async function listActiveUserSessions(
@@ -889,17 +941,19 @@ export async function createSshAgent(
     name: string;
     allowedUsersCsv: string;
     allowedGroupId: string | null;
+    allowGroupRoot?: boolean;
     createdByIp: string | null;
   },
 ): Promise<{ createdAt: string }> {
   const nowIso = new Date().toISOString();
+  const allowGroupRoot = opts.allowedGroupId && opts.allowGroupRoot ? 1 : 0;
   await db
     .prepare(
       `INSERT INTO ssh_agents (
          id, token_hash, token_prefix, owner_user_id, hostname, name,
-         allowed_users_csv, allowed_group_id, created_by_ip,
+         allowed_users_csv, allowed_group_id, allow_group_root, created_by_ip,
          created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       opts.id,
@@ -910,6 +964,7 @@ export async function createSshAgent(
       opts.name,
       opts.allowedUsersCsv,
       opts.allowedGroupId,
+      allowGroupRoot,
       opts.createdByIp,
       nowIso,
       nowIso,
@@ -1048,18 +1103,21 @@ export async function updateUserSshAgent(
     name: string;
     allowedUsersCsv: string;
     allowedGroupId: string | null;
+    allowGroupRoot?: boolean;
   },
 ): Promise<boolean> {
+  const allowGroupRoot = opts.allowedGroupId && opts.allowGroupRoot ? 1 : 0;
   const res = await db
     .prepare(
       `UPDATE ssh_agents
-       SET name = ?, allowed_users_csv = ?, allowed_group_id = ?, updated_at = ?
+       SET name = ?, allowed_users_csv = ?, allowed_group_id = ?, allow_group_root = ?, updated_at = ?
        WHERE id = ? AND owner_user_id = ? AND revoked_at IS NULL`,
     )
     .bind(
       opts.name,
       opts.allowedUsersCsv,
       opts.allowedGroupId,
+      allowGroupRoot,
       new Date().toISOString(),
       opts.id,
       opts.ownerUserId,

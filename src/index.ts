@@ -30,6 +30,8 @@ import {
   deleteOtherUserSessions,
   deleteSessionByHash,
   deleteSshAgentHard,
+  deleteUserAccessTokens,
+  deleteUserEnrollSessions,
   deleteUserSessionById,
   ensureGroup,
   findActiveSession,
@@ -75,6 +77,7 @@ import {
   writeAuditLog,
 } from "./db.ts";
 import {
+  SUPPORTED_OIDC_SCOPES,
   buildJwksDocument,
   buildOpenIdConfiguration,
   handleDeviceAuthorization,
@@ -89,11 +92,13 @@ import {
   SSH_AGENT_SESSION_TTL_SECONDS,
   buildCertKeyId,
   buildLinkedAgentPrincipal,
+  buildOpenSshKrl,
   clampSshCertTtl,
   computeOpenSshFingerprint,
   formatOpenSshEd25519Pubkey,
   generateDeviceUserCode,
   generateSshAgentId,
+  hasMfaAmr,
   importEd25519CaKeys,
   isFreshMfaSession,
   normalizeUserCode,
@@ -155,7 +160,42 @@ const ENROLL_TTL_SECONDS = 3_600;
 const CHALLENGE_TTL_MS = 300_000;
 const STEPUP_TTL_MS = 300_000;
 const TOTP_PENDING_TTL_MS = 600_000;
-const ACCESS_LOGOUT_URL = "https://tianshome.cloudflareaccess.com/cdn-cgi/access/logout";
+const MAX_REQUEST_BODY_BYTES = 65_536;
+const ACCESS_TEAM_DOMAIN_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const SUPPORTED_SCOPE_SET = new Set<string>(SUPPORTED_OIDC_SCOPES);
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super("Request body too large.");
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+let dummyPasswordHashPromise: Promise<string> | null = null;
+function getDummyPasswordHash(): Promise<string> {
+  if (!dummyPasswordHashPromise) {
+    dummyPasswordHashPromise = hashPassword("dummy-password-for-timing-equalization");
+  }
+  return dummyPasswordHashPromise;
+}
+
+function getAccessTeamDomain(env: Env): string | null {
+  const raw = env.ACCESS_TEAM_DOMAIN?.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "") ?? "";
+  if (!raw || !ACCESS_TEAM_DOMAIN_RE.test(raw)) return null;
+  return raw.toLowerCase();
+}
+
+function getAccessLogoutUrl(env: Env): string | null {
+  const domain = getAccessTeamDomain(env);
+  return domain ? `https://${domain}/cdn-cgi/access/logout` : null;
+}
+
+function buildCspHeader(env: Env): string {
+  const domain = getAccessTeamDomain(env);
+  const formAction = domain ? `'self' https://${domain}` : "'self'";
+  return `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action ${formAction}`;
+}
 const OTC_MIN_CODE_TTL_SECONDS = 60;
 const OTC_DEFAULT_CODE_TTL_SECONDS = 300;
 const OTC_MAX_CODE_TTL_SECONDS = 3600;
@@ -243,6 +283,7 @@ function toSshAgentSummary(row: SshAgentDetailRow): SshAgentSummary {
     allowedUsers: parseAllowedUsersCsv(row.allowed_users_csv),
     allowedGroupId: row.allowed_group_id,
     allowedGroupName: row.allowed_group_name,
+    allowGroupRoot: row.allow_group_root === 1,
     ownerEmail: row.owner_email,
     ownerDisplayName: row.owner_display_name,
     ownerStillInGroup: row.owner_still_in_group === 1,
@@ -263,7 +304,7 @@ async function authorizeUserForLinkedAgent(
   userId: string,
   agentId: string,
 ): Promise<
-  | { ok: true; agent: SshAgentDetailRow; accessGrantLabel: string }
+  | { ok: true; agent: SshAgentDetailRow; accessGrantLabel: string; isOwner: boolean }
   | { ok: false; status: 403 | 404; error: string; agent?: SshAgentDetailRow }
 > {
   const agent = await findSshAgentDetailById(db, agentId);
@@ -275,7 +316,7 @@ async function authorizeUserForLinkedAgent(
     };
   }
   if (agent.owner_user_id === userId) {
-    return { ok: true, agent, accessGrantLabel: "Owner" };
+    return { ok: true, agent, accessGrantLabel: "Owner", isOwner: true };
   }
   if (agent.allowed_group_id && agent.owner_still_in_group === 1) {
     const grp = await userBelongsToGroupId(db, userId, agent.allowed_group_id);
@@ -284,6 +325,7 @@ async function authorizeUserForLinkedAgent(
         ok: true,
         agent,
         accessGrantLabel: `Group: ${agent.allowed_group_name ?? grp.name}`,
+        isOwner: false,
       };
     }
   }
@@ -294,9 +336,6 @@ async function authorizeUserForLinkedAgent(
     agent,
   };
 }
-
-const CSP_HEADER =
-  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' https://tianshome.cloudflareaccess.com";
 
 type AppContext = Context<{ Bindings: Env }>;
 
@@ -364,7 +403,7 @@ function clearCookie(c: AppContext, name: string): void {
 }
 
 function htmlResponse(c: AppContext, status: number, html: string): Response {
-  c.header("Content-Security-Policy", CSP_HEADER);
+  c.header("Content-Security-Policy", buildCspHeader(c.env));
   c.header("Cache-Control", "no-store");
   return c.html(html, status as 200);
 }
@@ -449,8 +488,15 @@ async function issueSignedSshCertificate(
     enforceFreshMfaForAdmin: boolean;
     routerName?: string;
     sshClientIp?: string;
+    sourceAddressCidr?: string;
   },
 ): Promise<{ status: number; body: Record<string, unknown> }> {
+  if (opts.amr.includes("otc")) {
+    return {
+      status: 403,
+      body: { error: "One-time code sessions cannot mint SSH certificates." },
+    };
+  }
   let userPubkeyRaw: Uint8Array<ArrayBuffer>;
   try {
     userPubkeyRaw = parseOpenSshEd25519Pubkey(opts.publicKey);
@@ -513,6 +559,7 @@ async function issueSignedSshCertificate(
     serial,
     routerName: opts.routerName,
     agentId: opts.agentId,
+    clientIp: opts.sshClientIp,
   });
   await updateSshCertKeyId(c.env.DB, serial, keyId);
 
@@ -531,6 +578,7 @@ async function issueSignedSshCertificate(
       principals,
       ttlSeconds: ttl,
       clockSkewSeconds: 60,
+      sourceAddressCidr: opts.sourceAddressCidr,
       allowAgentForwarding: isAdminGrant,
       allowPortForwarding: isAdminGrant,
       allowX11Forwarding: false,
@@ -630,6 +678,26 @@ async function requireTrustedSsoSession(
   return { session: ssoSession, user };
 }
 
+function requireFreshMfaForAccountAction(
+  c: AppContext,
+  session: SessionRow,
+  purpose: "sso" | "enroll",
+): Response | null {
+  if (purpose === "enroll") return null;
+  const amr = parseJsonStringArray(session.amr_json);
+  if (amr.includes("otc") || !isFreshMfaSession(session.auth_time, amr)) {
+    return c.json(
+      {
+        error: "Please re-authenticate with MFA before changing account security settings.",
+        reauthRequired: true,
+        reauthUrl: "/login?return_to=%2Faccount",
+      },
+      403,
+    );
+  }
+  return null;
+}
+
 async function issueSsoSession(
   c: AppContext,
   user: UserRow,
@@ -648,6 +716,8 @@ async function issueSsoSession(
     ipAddress: getClientIp(c),
     userAgent: c.req.header("user-agent") ?? null,
   });
+  await deleteUserEnrollSessions(c.env.DB, user.id);
+  clearCookie(c, COOKIE_ENROLL);
   setSessionCookie(c, COOKIE_SSO, rawToken, SSO_TTL_SECONDS);
 }
 
@@ -696,9 +766,57 @@ async function authenticateSshAgent(
   return { status: "unauthorized" };
 }
 
-async function readJsonBody<T>(c: AppContext): Promise<T | null> {
+async function readBoundedText(
+  c: AppContext,
+  maxBytes = MAX_REQUEST_BODY_BYTES,
+): Promise<{ ok: true; text: string } | { ok: false; status: 413 }> {
+  const clHeader = c.req.header("content-length");
+  if (clHeader !== undefined) {
+    const parsedLen = Number(clHeader);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      return { ok: false, status: 413 };
+    }
+  }
+  const stream = c.req.raw.body;
+  if (!stream) {
+    return { ok: true, text: "" };
+  }
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
   try {
-    return (await c.req.json()) as T;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, status: 413 };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(merged) };
+}
+
+async function readJsonBody<T>(c: AppContext, maxBytes = MAX_REQUEST_BODY_BYTES): Promise<T | null> {
+  const res = await readBoundedText(c, maxBytes);
+  if (!res.ok) {
+    throw new PayloadTooLargeError();
+  }
+  if (!res.text) return null;
+  try {
+    return JSON.parse(res.text) as T;
   } catch {
     return null;
   }
@@ -885,13 +1003,23 @@ app.get("/oauth2/authorize", async (c) => {
 
 // OIDC Token Endpoint
 app.post("/oauth2/token", async (c) => {
-  const bodyText = await c.req.text();
-  const form = new URLSearchParams(bodyText);
+  const ip = getClientIp(c);
+  const rl = await getIpCoordinator(c.env, ip).checkRateLimit("oauth2:token", 60, 60_000);
+  if (!rl.allowed) {
+    return c.json({ error: "slow_down", error_description: "Rate limit exceeded." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
+  const bodyRes = await readBoundedText(c);
+  if (!bodyRes.ok) {
+    return c.json({ error: "invalid_request", error_description: "Request body too large." }, 413);
+  }
+  const form = new URLSearchParams(bodyRes.text);
   const res = await handleTokenExchange(
     c.env,
     c.req.header("authorization") ?? null,
     form,
-    getClientIp(c),
+    ip,
   );
   return c.json(res.body, res.status as 200, res.headers);
 });
@@ -905,7 +1033,11 @@ app.get("/oauth2/userinfo", async (c) => {
 app.post("/oauth2/userinfo", async (c) => {
   let authHeader = c.req.header("authorization") ?? null;
   if (!authHeader) {
-    const form = new URLSearchParams(await c.req.text());
+    const bodyRes = await readBoundedText(c);
+    if (!bodyRes.ok) {
+      return c.json({ error: "invalid_request", error_description: "Request body too large." }, 413);
+    }
+    const form = new URLSearchParams(bodyRes.text);
     const formToken = form.get("access_token");
     if (formToken) authHeader = `Bearer ${formToken}`;
   }
@@ -936,7 +1068,15 @@ app.get("/", async (c) => {
       };
     }
   }
-  return htmlResponse(c, 200, renderHomePage({ user, csrfToken }));
+  return htmlResponse(
+    c,
+    200,
+    renderHomePage({
+      user,
+      csrfToken,
+      accessLogoutUrl: getAccessLogoutUrl(c.env) ?? undefined,
+    }),
+  );
 });
 
 // OIDC Device Authorization Endpoint (RFC 8628)
@@ -948,7 +1088,11 @@ app.post("/oauth2/device_authorization", async (c) => {
       "Retry-After": String(rl.retryAfterSeconds),
     });
   }
-  const form = new URLSearchParams(await c.req.text());
+  const bodyRes = await readBoundedText(c);
+  if (!bodyRes.ok) {
+    return c.json({ error: "invalid_request", error_description: "Request body too large." }, 413);
+  }
+  const form = new URLSearchParams(bodyRes.text);
   const res = await handleDeviceAuthorization(c.env, form, ip);
   return c.json(res.body, res.status as 200, res.headers);
 });
@@ -1193,6 +1337,7 @@ app.get("/account", async (c) => {
       userGroupOptions: toGroupSummaries(groupRows),
       ownedSshAgents: ownedAgents.map(toSshAgentSummary),
       sharedSshAgents: sharedAgents.map(toSshAgentSummary),
+      accessLogoutUrl: getAccessLogoutUrl(c.env) ?? undefined,
     }),
   );
 });
@@ -1217,7 +1362,15 @@ app.get("/logout", async (c) => {
       };
     }
   }
-  return htmlResponse(c, 200, renderLogoutPage({ user, csrfToken }));
+  return htmlResponse(
+    c,
+    200,
+    renderLogoutPage({
+      user,
+      csrfToken,
+      accessLogoutUrl: getAccessLogoutUrl(c.env) ?? undefined,
+    }),
+  );
 });
 
 app.post("/logout", async (c) => {
@@ -1225,7 +1378,11 @@ app.post("/logout", async (c) => {
   let formCsrf: string | undefined;
   let includeAccess = false;
   if (contentType.includes("application/x-www-form-urlencoded")) {
-    const form = new URLSearchParams(await c.req.text());
+    const bodyRes = await readBoundedText(c);
+    if (!bodyRes.ok) {
+      return c.json({ error: "Request body too large." }, 413);
+    }
+    const form = new URLSearchParams(bodyRes.text);
     formCsrf = form.get("csrf_token") ?? undefined;
     includeAccess = form.get("include_access") === "1" || form.get("include_access") === "true";
   } else if (contentType.includes("application/json")) {
@@ -1263,10 +1420,13 @@ app.post("/logout", async (c) => {
       metadata: { includeAccess },
     });
   }
-  const redirectTo = includeAccess ? ACCESS_LOGOUT_URL : "/";
+  const accessLogoutUrl = getAccessLogoutUrl(c.env);
+  const redirectTo = includeAccess && accessLogoutUrl
+    ? accessLogoutUrl
+    : "/login?logged_out=1";
   const accept = c.req.header("accept") ?? "";
   if (accept.includes("application/json") || contentType.includes("application/json")) {
-    return c.json({ ok: true, redirectTo });
+    return c.json({ ok: true, redirectTo, accessLogoutUrl: includeAccess ? accessLogoutUrl : null });
   }
   return c.redirect(redirectTo, 302);
 });
@@ -1482,27 +1642,43 @@ app.post("/api/auth/stepup/verify", async (c) => {
 
 app.post("/api/auth/u2f/options", async (c) => {
   const ip = getClientIp(c);
-  const rl = await getIpCoordinator(c.env, ip).checkRateLimit("u2f_opt", 30, 60_000);
+  const ipCoord = getIpCoordinator(c.env, ip);
+  const rl = await ipCoord.checkRateLimit("u2f_opt", 30, 60_000);
   if (!rl.allowed) {
     return c.json({ error: "Rate limit exceeded." }, 429, {
       "Retry-After": String(rl.retryAfterSeconds),
     });
   }
-  const body = await readJsonBody<{ identifier?: string }>(c);
+  const body = await readJsonBody<{ identifier?: string; password?: string }>(c);
   const identifier = body?.identifier?.trim() ?? "";
-  if (!identifier) {
-    return c.json({ error: "Email or username is required." }, 400);
+  const password = body?.password ?? "";
+  if (!identifier || !password) {
+    return c.json({ error: "Email or username and password are required." }, 400);
   }
 
   const user = await findUserByIdentifier(c.env.DB, identifier);
-  let creds = user ? await listUserCredentials(c.env.DB, user.id) : [];
-  let requiresPassword = true;
-  if (user) {
-    requiresPassword = Boolean(user.password_hash);
+  const preAuthKey = `u2f_preauth:${user ? user.id : identifier.toLowerCase()}`;
+  const preAuthRl = await ipCoord.checkRateLimit(preAuthKey, 10, 300_000);
+  if (!preAuthRl.allowed) {
+    return c.json({ error: "Too many failed attempts. Please wait 5 minutes." }, 429, {
+      "Retry-After": String(preAuthRl.retryAfterSeconds),
+    });
+  }
+
+  let passwordOk = false;
+  if (user && user.password_hash) {
+    passwordOk = await verifyPassword(password, user.password_hash);
   } else {
-    // Timing-safe fake lookup response to avoid user enumeration
-    await sha256Hex(`${identifier}:u2f-dummy`);
-    creds = [];
+    const dummyHash = await getDummyPasswordHash();
+    await verifyPassword(password, dummyHash);
+  }
+  if (!user || !passwordOk) {
+    return c.json({ error: "Invalid credentials." }, 401);
+  }
+
+  const creds = await listUserCredentials(c.env.DB, user.id);
+  if (creds.length === 0) {
+    return c.json({ error: "No security key registered for this account." }, 400);
   }
 
   const options = await createU2fAuthOptions(c.env.RP_ID, creds);
@@ -1513,16 +1689,18 @@ app.post("/api/auth/u2f/options", async (c) => {
     JSON.stringify({
       type: "u2f_auth",
       challenge: options.challenge,
-      userId: user?.id ?? null,
+      userId: user.id,
+      passwordVerified: true,
     }),
     CHALLENGE_TTL_MS,
   );
-  return c.json({ options, challengeId, requiresPassword });
+  return c.json({ options, challengeId, requiresPassword: true });
 });
 
 app.post("/api/auth/u2f/verify", async (c) => {
   const ip = getClientIp(c);
-  const rl = await getIpCoordinator(c.env, ip).checkRateLimit("u2f_ver", 30, 60_000);
+  const ipCoord = getIpCoordinator(c.env, ip);
+  const rl = await ipCoord.checkRateLimit("u2f_ver", 30, 60_000);
   if (!rl.allowed) {
     return c.json({ error: "Rate limit exceeded." }, 429, {
       "Retry-After": String(rl.retryAfterSeconds),
@@ -1549,19 +1727,16 @@ app.post("/api/auth/u2f/verify", async (c) => {
     type: string;
     challenge: string;
     userId: string | null;
+    passwordVerified?: boolean;
   };
   if (parsed.type !== "u2f_auth" || !parsed.userId) {
     return c.json({ error: "Invalid credentials." }, 401);
   }
 
-  const userRl = await getUserCoordinator(c.env, parsed.userId).checkRateLimit(
-    "u2f_user",
-    10,
-    300_000,
-  );
-  if (!userRl.allowed) {
+  const preAuthRl = await ipCoord.checkRateLimit(`u2f_ver_pre:${parsed.userId}`, 10, 300_000);
+  if (!preAuthRl.allowed) {
     return c.json({ error: "Too many attempts. Please wait." }, 429, {
-      "Retry-After": String(userRl.retryAfterSeconds),
+      "Retry-After": String(preAuthRl.retryAfterSeconds),
     });
   }
 
@@ -1576,6 +1751,19 @@ app.post("/api/auth/u2f/verify", async (c) => {
       return c.json({ error: "Invalid credentials." }, 401);
     }
     passwordVerified = true;
+  } else if (parsed.passwordVerified) {
+    passwordVerified = true;
+  }
+
+  const userRl = await getUserCoordinator(c.env, parsed.userId).checkRateLimit(
+    "u2f_user",
+    10,
+    300_000,
+  );
+  if (!userRl.allowed) {
+    return c.json({ error: "Too many attempts. Please wait." }, 429, {
+      "Retry-After": String(userRl.retryAfterSeconds),
+    });
   }
 
   const storedCred = await findCredentialById(c.env.DB, body.credential.id);
@@ -1620,7 +1808,8 @@ app.post("/api/auth/u2f/verify", async (c) => {
 
 app.post("/api/auth/totp/verify", async (c) => {
   const ip = getClientIp(c);
-  const ipRl = await getIpCoordinator(c.env, ip).checkRateLimit("totp_ver", 30, 60_000);
+  const ipCoord = getIpCoordinator(c.env, ip);
+  const ipRl = await ipCoord.checkRateLimit("totp_ver", 30, 60_000);
   if (!ipRl.allowed) {
     return c.json({ error: "Rate limit exceeded." }, 429, {
       "Retry-After": String(ipRl.retryAfterSeconds),
@@ -1640,8 +1829,30 @@ app.post("/api/auth/totp/verify", async (c) => {
     return c.json({ error: "Identifier, password, and verification code are required." }, 400);
   }
 
-  const userRl = await getUserCoordinator(c.env, identifier).checkRateLimit(
-    "totp_user",
+  const user = await findUserByIdentifier(c.env.DB, identifier);
+  const preAuthKey = `totp:preauth:${user ? user.id : identifier.toLowerCase()}`;
+  const preAuthRl = await ipCoord.checkRateLimit(preAuthKey, 5, 300_000);
+  if (!preAuthRl.allowed) {
+    return c.json({ error: "Too many failed attempts. Please wait 5 minutes." }, 429, {
+      "Retry-After": String(preAuthRl.retryAfterSeconds),
+    });
+  }
+
+  if (!user || !user.password_hash) {
+    // Timing equalization dummy hash check
+    const dummyHash = await getDummyPasswordHash();
+    await verifyPassword(password, dummyHash);
+    return c.json({ error: "Invalid credentials." }, 401);
+  }
+  const passwordOk = await verifyPassword(password, user.password_hash);
+  if (!passwordOk) {
+    return c.json({ error: "Invalid credentials." }, 401);
+  }
+
+  // Only consume the global per-user TOTP bucket after password proof
+  // so remote IPs cannot lock out a victim's account via bad passwords.
+  const userRl = await getUserCoordinator(c.env, user.id).checkRateLimit(
+    "totp:verify",
     5,
     300_000,
   );
@@ -1649,27 +1860,6 @@ app.post("/api/auth/totp/verify", async (c) => {
     return c.json({ error: "Too many failed attempts. Please wait 5 minutes." }, 429, {
       "Retry-After": String(userRl.retryAfterSeconds),
     });
-  }
-
-  const user = await findUserByIdentifier(c.env.DB, identifier);
-  if (!user || !user.password_hash) {
-    // Timing equalization dummy hash check
-    await hashPassword("dummy-password-for-timing-equalization");
-    return c.json({ error: "Invalid credentials." }, 401);
-  }
-  const userIdRl = await getUserCoordinator(c.env, user.id).checkRateLimit(
-    "totp_user_id",
-    5,
-    300_000,
-  );
-  if (!userIdRl.allowed) {
-    return c.json({ error: "Too many failed attempts. Please wait 5 minutes." }, 429, {
-      "Retry-After": String(userIdRl.retryAfterSeconds),
-    });
-  }
-  const passwordOk = await verifyPassword(password, user.password_hash);
-  if (!passwordOk) {
-    return c.json({ error: "Invalid credentials." }, 401);
   }
 
   const totpRes = await verifyTotpOrRecovery(c.env, user, code);
@@ -1835,6 +2025,8 @@ app.post("/api/account/password", async (c) => {
   await c.env.DB.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
     .bind(passwordHash, new Date().toISOString(), ctx.user.id)
     .run();
+  await deleteOtherUserSessions(c.env.DB, ctx.user.id, ctx.session.id);
+  await deleteUserAccessTokens(c.env.DB, ctx.user.id);
   await writeAuditLog(c.env.DB, {
     eventType: "account.password_updated",
     userId: ctx.user.id,
@@ -1847,6 +2039,8 @@ app.post("/api/account/password", async (c) => {
 app.post("/api/account/webauthn/register/options", async (c) => {
   const ctx = await getAccountSession(c);
   if (!ctx) return c.json({ error: "Authentication required." }, 401);
+  const reauthResp = requireFreshMfaForAccountAction(c, ctx.session, ctx.kind);
+  if (reauthResp) return reauthResp;
   const body = await readJsonBody<{ kind?: string; name?: string }>(c);
   const kind: CredentialKind | null =
     body?.kind === "passkey" || body?.kind === "u2f" ? body.kind : null;
@@ -1883,6 +2077,8 @@ app.post("/api/account/webauthn/register/options", async (c) => {
 app.post("/api/account/webauthn/register/verify", async (c) => {
   const ctx = await getAccountSession(c);
   if (!ctx) return c.json({ error: "Authentication required." }, 401);
+  const reauthResp = requireFreshMfaForAccountAction(c, ctx.session, ctx.kind);
+  if (reauthResp) return reauthResp;
   const body = await readJsonBody<{
     challengeId?: string;
     kind?: string;
@@ -1971,6 +2167,8 @@ app.post("/api/account/webauthn/register/verify", async (c) => {
 app.post("/api/account/totp/begin", async (c) => {
   const ctx = await getAccountSession(c);
   if (!ctx) return c.json({ error: "Authentication required." }, 401);
+  const reauthResp = requireFreshMfaForAccountAction(c, ctx.session, ctx.kind);
+  if (reauthResp) return reauthResp;
 
   const secretBytes = generateTotpSecret(20);
   const secretBase32 = base32Encode(secretBytes);
@@ -1999,6 +2197,8 @@ app.post("/api/account/totp/begin", async (c) => {
 app.post("/api/account/totp/confirm", async (c) => {
   const ctx = await getAccountSession(c);
   if (!ctx) return c.json({ error: "Authentication required." }, 401);
+  const reauthResp = requireFreshMfaForAccountAction(c, ctx.session, ctx.kind);
+  if (reauthResp) return reauthResp;
   const body = await readJsonBody<{ code?: string }>(c);
   const code = body?.code?.trim() ?? "";
   if (!/^\d{6}$/.test(code.replace(/\s+/g, ""))) {
@@ -2030,6 +2230,7 @@ app.post("/api/account/totp/confirm", async (c) => {
     return c.json({ error: "Verification code did not match. Try again." }, 400);
   }
 
+  const wasTotpEnabled = ctx.user.totp_enabled === 1;
   await c.env.DB.prepare(
     "UPDATE users SET totp_secret_enc = ?, totp_enabled = 1, totp_last_step = ?, updated_at = ? WHERE id = ?",
   )
@@ -2042,9 +2243,13 @@ app.post("/api/account/totp/confirm", async (c) => {
     recoveryCodes.map((rc) => sha256Hex(normalizeRecoveryCode(rc))),
   );
   await replaceRecoveryCodes(c.env.DB, ctx.user.id, hashes);
+  if (wasTotpEnabled) {
+    await deleteOtherUserSessions(c.env.DB, ctx.user.id, ctx.session.id);
+    await deleteUserAccessTokens(c.env.DB, ctx.user.id);
+  }
 
   await writeAuditLog(c.env.DB, {
-    eventType: "account.totp_enabled",
+    eventType: wasTotpEnabled ? "account.totp_rotated" : "account.totp_enabled",
     userId: ctx.user.id,
     actor: ctx.user.email,
     ipAddress: getClientIp(c),
@@ -2056,6 +2261,8 @@ app.post("/api/account/totp/confirm", async (c) => {
 app.post("/api/account/credentials/delete", async (c) => {
   const ctx = await getAccountSession(c);
   if (!ctx) return c.json({ error: "Authentication required." }, 401);
+  const reauthResp = requireFreshMfaForAccountAction(c, ctx.session, ctx.kind);
+  if (reauthResp) return reauthResp;
   const body = await readJsonBody<{ credentialId?: string }>(c);
   const credentialId = body?.credentialId?.trim() ?? "";
   if (!credentialId) {
@@ -2077,6 +2284,8 @@ app.post("/api/account/credentials/delete", async (c) => {
   await c.env.DB.prepare("DELETE FROM webauthn_credentials WHERE id = ? AND user_id = ?")
     .bind(credentialId, ctx.user.id)
     .run();
+  await deleteOtherUserSessions(c.env.DB, ctx.user.id, ctx.session.id);
+  await deleteUserAccessTokens(c.env.DB, ctx.user.id);
   await writeAuditLog(c.env.DB, {
     eventType: "account.webauthn_deleted",
     userId: ctx.user.id,
@@ -2103,6 +2312,8 @@ app.post("/api/account/otc/create", async (c) => {
   if (!ctx) {
     return c.json({ error: "Trusted SSO session required." }, 403);
   }
+  const reauthResp = requireFreshMfaForAccountAction(c, ctx.session, "sso");
+  if (reauthResp) return reauthResp;
   const rl = await getUserCoordinator(c.env, ctx.user.id).checkRateLimit("otc_create", 20, 300_000);
   if (!rl.allowed) {
     return c.json({ error: "Too many one-time code requests. Please wait a few minutes." }, 429, {
@@ -2229,14 +2440,15 @@ app.post("/api/account/sessions/revoke-others", async (c) => {
     return c.json({ error: "Trusted SSO session required." }, 403);
   }
   const revokedCount = await deleteOtherUserSessions(c.env.DB, ctx.user.id, ctx.session.id);
+  const revokedTokensCount = await deleteUserAccessTokens(c.env.DB, ctx.user.id);
   await writeAuditLog(c.env.DB, {
     eventType: "account.other_sessions_revoked",
     userId: ctx.user.id,
     actor: ctx.user.email,
     ipAddress: getClientIp(c),
-    metadata: { revokedCount },
+    metadata: { revokedCount, revokedTokensCount },
   });
-  return c.json({ ok: true, revokedCount });
+  return c.json({ ok: true, revokedCount, revokedTokensCount });
 });
 
 // ---- Admin APIs (Bearer ADMIN_API_TOKEN) ----
@@ -2412,24 +2624,30 @@ app.post("/api/admin/invites", async (c) => {
 
 app.get("/api/admin/clients", async (c) => {
   const res = await c.env.DB.prepare(
-    "SELECT client_id, name, redirect_uris_json, require_pkce, created_at, updated_at FROM oidc_clients ORDER BY client_id ASC",
+    "SELECT client_id, name, redirect_uris_json, require_pkce, allowed_scopes_json, created_at, updated_at FROM oidc_clients ORDER BY client_id ASC",
   ).all<{
     client_id: string;
     name: string;
     redirect_uris_json: string;
     require_pkce: number;
+    allowed_scopes_json?: string;
     created_at: string;
     updated_at: string;
   }>();
   return c.json({
-    clients: res.results.map((r) => ({
-      clientId: r.client_id,
-      name: r.name,
-      redirectUris: parseJsonStringArray(r.redirect_uris_json),
-      requirePkce: r.require_pkce === 1,
-      createdAt: r.created_at,
-      updatedAt: r.updated_at,
-    })),
+    clients: res.results.map((r) => {
+      const parsedScopes = parseJsonStringArray(r.allowed_scopes_json);
+      return {
+        clientId: r.client_id,
+        name: r.name,
+        redirectUris: parseJsonStringArray(r.redirect_uris_json),
+        requirePkce: r.require_pkce === 1,
+        allowedScopes:
+          parsedScopes.length > 0 ? parsedScopes : ["openid", "email", "profile", "groups"],
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      };
+    }),
   });
 });
 
@@ -2440,6 +2658,7 @@ app.post("/api/admin/clients", async (c) => {
     redirectUris?: string[];
     clientSecret?: string;
     requirePkce?: boolean;
+    allowedScopes?: string[];
   }>(c);
   const clientId = body?.clientId?.trim() ?? "";
   const name = body?.name?.trim() ?? "";
@@ -2453,6 +2672,20 @@ app.post("/api/admin/clients", async (c) => {
       400,
     );
   }
+  let allowedScopes = ["openid", "email", "profile", "groups"];
+  if (body?.allowedScopes !== undefined) {
+    if (
+      !Array.isArray(body.allowedScopes) ||
+      body.allowedScopes.length === 0 ||
+      body.allowedScopes.some((s) => typeof s !== "string" || !SUPPORTED_SCOPE_SET.has(s.trim()))
+    ) {
+      return c.json(
+        { error: `allowedScopes must be a non-empty subset of: ${SUPPORTED_OIDC_SCOPES.join(", ")}` },
+        400,
+      );
+    }
+    allowedScopes = Array.from(new Set(body.allowedScopes.map((s) => s.trim())));
+  }
   const secretHash = await sha256Hex(clientSecret);
   const requirePkce = body?.requirePkce === false ? 0 : 1;
   const now = new Date().toISOString();
@@ -2460,27 +2693,51 @@ app.post("/api/admin/clients", async (c) => {
   if (existing) {
     await c.env.DB.prepare(
       `UPDATE oidc_clients
-       SET client_secret_hash = ?, name = ?, redirect_uris_json = ?, require_pkce = ?, updated_at = ?
+       SET client_secret_hash = ?, name = ?, redirect_uris_json = ?, require_pkce = ?, allowed_scopes_json = ?, updated_at = ?
        WHERE client_id = ?`,
     )
-      .bind(secretHash, name, JSON.stringify(redirectUris), requirePkce, now, clientId)
+      .bind(
+        secretHash,
+        name,
+        JSON.stringify(redirectUris),
+        requirePkce,
+        JSON.stringify(allowedScopes),
+        now,
+        clientId,
+      )
       .run();
   } else {
     await c.env.DB.prepare(
-      `INSERT INTO oidc_clients (client_id, client_secret_hash, name, redirect_uris_json, require_pkce, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO oidc_clients (client_id, client_secret_hash, name, redirect_uris_json, require_pkce, allowed_scopes_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-      .bind(clientId, secretHash, name, JSON.stringify(redirectUris), requirePkce, now, now)
+      .bind(
+        clientId,
+        secretHash,
+        name,
+        JSON.stringify(redirectUris),
+        requirePkce,
+        JSON.stringify(allowedScopes),
+        now,
+        now,
+      )
       .run();
   }
   await writeAuditLog(c.env.DB, {
     eventType: existing ? "admin.client_updated" : "admin.client_created",
     actor: "admin-api",
     ipAddress: getClientIp(c),
-    metadata: { clientId, redirectUris, requirePkce: requirePkce === 1 },
+    metadata: { clientId, redirectUris, requirePkce: requirePkce === 1, allowedScopes },
   });
   return c.json(
-    { clientId, name, redirectUris, requirePkce: requirePkce === 1, created: !existing },
+    {
+      clientId,
+      name,
+      redirectUris,
+      requirePkce: requirePkce === 1,
+      allowedScopes,
+      created: !existing,
+    },
     existing ? 200 : 201,
   );
 });
@@ -2588,6 +2845,22 @@ app.get("/api/ssh/revoked-serials", async (c) => {
   );
 });
 
+app.get("/api/ssh/revoked.krl", async (c) => {
+  const pubRaw = decodeBase64Raw(c.env.SSH_CA_ED25519_PUB_RAW_B64);
+  const revokedSerials = await listRevokedSshSerials(c.env.DB);
+  const krlBytes = buildOpenSshKrl({
+    caPubkeyRaw: pubRaw,
+    revokedSerials,
+  });
+  return new Response(krlBytes, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "Cache-Control": "public, max-age=60",
+    },
+  });
+});
+
 const IDENT_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 
 app.post("/api/ssh/agent/link/start", async (c) => {
@@ -2650,6 +2923,13 @@ app.post("/api/ssh/agent/link/start", async (c) => {
 });
 
 app.post("/api/ssh/agent/link/wait", async (c) => {
+  const ip = getClientIp(c);
+  const rl = await getIpCoordinator(c.env, ip).checkRateLimit("ssh:agent:link:wait", 60, 60_000);
+  if (!rl.allowed) {
+    return c.json({ error: "Rate limit exceeded." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
   const body = await readJsonBody<{
     code?: string;
     pollToken?: string;
@@ -2766,6 +3046,7 @@ app.post("/api/ssh/agent/session", async (c) => {
       clientVersion,
       publicKey,
       agentId,
+      agentIp: getClientIp(c).slice(0, 64),
       ttlMs,
     });
     if (created) break;
@@ -2788,6 +3069,13 @@ app.post("/api/ssh/agent/session", async (c) => {
 });
 
 app.post("/api/ssh/agent/wait", async (c) => {
+  const ip = getClientIp(c);
+  const rl = await getIpCoordinator(c.env, ip).checkRateLimit("ssh:agent:wait", 120, 60_000);
+  if (!rl.allowed) {
+    return c.json({ error: "Rate limit exceeded." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
   const body = await readJsonBody<{
     code?: string;
     pollToken?: string;
@@ -2952,6 +3240,7 @@ async function handleSshLinkWebDecision(c: AppContext, decision: "approved" | "d
     name?: string;
     allowedUsers?: string[] | string;
     allowedGroupId?: string | null;
+    allowGroupRoot?: boolean;
   }>(c);
   const normCode = normalizeUserCode(body?.code?.trim() ?? "");
   if (normCode.length < 6) {
@@ -3027,6 +3316,8 @@ async function handleSshLinkWebDecision(c: AppContext, decision: "approved" | "d
   const tokenHash = await sha256Hex(agentToken);
   const tokenPrefix = agentToken.slice(0, 10);
 
+  const allowGroupRoot = Boolean(allowedGroupId && body?.allowGroupRoot === true);
+
   await createSshAgent(c.env.DB, {
     id: agentId,
     tokenHash,
@@ -3036,6 +3327,7 @@ async function handleSshLinkWebDecision(c: AppContext, decision: "approved" | "d
     name: displayName,
     allowedUsersCsv: allowedParsed.csv,
     allowedGroupId,
+    allowGroupRoot,
     createdByIp: ip,
   });
 
@@ -3067,6 +3359,7 @@ async function handleSshLinkWebDecision(c: AppContext, decision: "approved" | "d
       allowedUsers: allowedParsed.users,
       allowedGroupId,
       allowedGroupName,
+      allowGroupRoot,
       agentIp: sess.agentIp,
     },
   });
@@ -3081,6 +3374,7 @@ async function handleSshLinkWebDecision(c: AppContext, decision: "approved" | "d
       allowedUsers: allowedParsed.users,
       allowedGroupId,
       allowedGroupName,
+      allowGroupRoot,
     },
   });
 }
@@ -3170,6 +3464,16 @@ async function renderSshApproveRoute(c: AppContext, rawCode: string): Promise<Re
     } else {
       agentOwnerEmail = authz.agent.owner_email;
       accessGrantLabel = authz.accessGrantLabel;
+      if (
+        !authz.isOwner &&
+        sess.targetUser === "root" &&
+        authz.agent.allow_group_root !== 1 &&
+        !groups.includes("admins")
+      ) {
+        canDecide = false;
+        authError =
+          "Root login on this shared SSH agent is disabled for non-owner group members. The agent owner can enable it on /account.";
+      }
     }
   }
 
@@ -3185,7 +3489,9 @@ async function renderSshApproveRoute(c: AppContext, rawCode: string): Promise<Re
       routerName: sess.routerName,
       targetUser: sess.targetUser,
       sshClientIp: sess.clientIp,
+      agentIp: sess.agentIp ?? undefined,
       browserIp: ip,
+      isLegacySharedToken: !sess.agentId,
       expiresAt: sess.expiresAt,
       agentOwnerEmail,
       accessGrantLabel,
@@ -3253,12 +3559,14 @@ async function handleSshWebDecision(c: AppContext, decision: "approved" | "denie
   }
 
   let linkedAgent: SshAgentDetailRow | null = null;
+  let linkedAgentIsOwner = false;
   if (sess.agentId) {
     const agentAuthz = await authorizeUserForLinkedAgent(c.env.DB, user.id, sess.agentId);
     if (!agentAuthz.ok) {
       return c.json({ error: agentAuthz.error }, agentAuthz.status);
     }
     linkedAgent = agentAuthz.agent;
+    linkedAgentIsOwner = agentAuthz.isOwner;
   }
 
   if (decision === "denied") {
@@ -3284,6 +3592,20 @@ async function handleSshWebDecision(c: AppContext, decision: "approved" | "denie
   const groups = await getUserGroups(c.env.DB, user.id);
   let signedRes: { status: number; body: Record<string, unknown> };
   if (linkedAgent) {
+    if (
+      !linkedAgentIsOwner &&
+      sess.targetUser === "root" &&
+      linkedAgent.allow_group_root !== 1 &&
+      !groups.includes("admins")
+    ) {
+      return c.json(
+        {
+          error:
+            "Root login on this shared SSH agent is disabled for non-owner group members. The agent owner can enable it on /account.",
+        },
+        403,
+      );
+    }
     const allowedUsers = parseAllowedUsersCsv(linkedAgent.allowed_users_csv);
     if (!allowedUsers.includes(sess.targetUser)) {
       return c.json(
@@ -3323,6 +3645,7 @@ async function handleSshWebDecision(c: AppContext, decision: "approved" | "denie
       enforceFreshMfaForAdmin: true,
       routerName: sess.routerName,
       sshClientIp: sess.clientIp,
+      sourceAddressCidr: "127.0.0.1/32,::1/128",
     });
   }
   if (signedRes.status !== 200) {
@@ -3364,6 +3687,15 @@ app.post("/api/ssh/sign", async (c) => {
   const scopes = auth.token.scope.split(/\s+/).filter(Boolean);
   if (!scopes.includes("ssh:sign")) {
     return c.json({ error: "Access token missing required ssh:sign scope." }, 403);
+  }
+  if (auth.amr.includes("otc") || !hasMfaAmr(auth.amr)) {
+    return c.json(
+      {
+        error:
+          "SSH certificate signing requires an MFA-authenticated token (one-time codes are not permitted).",
+      },
+      403,
+    );
   }
   const rl = await getUserCoordinator(c.env, auth.user.id).checkRateLimit("ssh_sign", 20, 300_000);
   if (!rl.allowed) {
@@ -3435,12 +3767,15 @@ app.post("/api/account/ssh/agents/update", async (c) => {
   if (!user || user.status !== "active") {
     return c.json({ error: "Account is inactive." }, 401);
   }
+  const reauthResp = requireFreshMfaForAccountAction(c, ssoSession, "sso");
+  if (reauthResp) return reauthResp;
 
   const body = await readJsonBody<{
     agentId?: string;
     name?: string;
     allowedUsers?: string[] | string;
     allowedGroupId?: string | null;
+    allowGroupRoot?: boolean;
   }>(c);
   const agentId = body?.agentId?.trim() ?? "";
   if (!agentId) {
@@ -3487,12 +3822,19 @@ app.post("/api/account/ssh/agents/update", async (c) => {
     }
   }
 
+  const nextAllowGroupRoot = nextGroupId
+    ? body?.allowGroupRoot !== undefined
+      ? body.allowGroupRoot === true
+      : existing.allow_group_root === 1
+    : false;
+
   const updated = await updateUserSshAgent(c.env.DB, {
     id: agentId,
     ownerUserId: user.id,
     name: nextName,
     allowedUsersCsv: allowedParsed.csv,
     allowedGroupId: nextGroupId,
+    allowGroupRoot: nextAllowGroupRoot,
   });
   if (!updated) {
     return c.json({ error: "SSH agent not found or already revoked." }, 404);
@@ -3509,6 +3851,7 @@ app.post("/api/account/ssh/agents/update", async (c) => {
       allowedUsers: allowedParsed.users,
       allowedGroupId: nextGroupId,
       allowedGroupName: nextGroupName,
+      allowGroupRoot: nextAllowGroupRoot,
     },
   });
 
@@ -3802,6 +4145,9 @@ app.notFound((c) => {
 });
 
 app.onError((err, c) => {
+  if (err instanceof PayloadTooLargeError) {
+    return c.json({ error: "Request body too large." }, 413);
+  }
   console.error("Unhandled worker error:", err instanceof Error ? err.message : "unknown");
   if (c.req.path.startsWith("/api/") || c.req.path.startsWith("/oauth2/")) {
     return c.json({ error: "Internal server error" }, 500);

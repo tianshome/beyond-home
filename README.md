@@ -73,6 +73,8 @@ Useful flags:
 - `--token-file <path>`: read `SSH_AGENT_TOKEN` from a file instead of CLI/env
 - `--no-ssh-ca`: skip configuring `/etc/ssh/sshd_config.d/45-beyond-home-ca.conf`, `/etc/ssh/beyond_home_user_ca.pub`, and `/etc/ssh/auth_principals/*`
 - `--ca-pubkey-file <path>`: use a local Ed25519 CA public key file instead of fetching `${IDP_URL}/api/ssh/ca.pub`
+- `--ca-fingerprint <SHA256:...>`: pin the expected SSH User CA public key fingerprint before configuring `sshd` (installer also enables a 5-minute OpenSSH KRL sync timer fetching `${IDP_URL}/api/ssh/revoked.krl`)
+- Shared group access on linked agents disables non-owner `root` approvals by default (`allow_group_root = 0`); owners can opt in on `/ssh/link` or `/account`
 - `--build-from-source`: compile from the GitHub source archive locally (requires Go)
 - `--binary <path>`: install from a local binary
 - `--skip-checksum`: disable `SHA256SUMS` verification (strict verification is enabled by default)
@@ -112,7 +114,7 @@ Add `--keep-config` with `--uninstall` to preserve `/etc/beyond-home-ssh-agent/a
 
 ## Worker Configuration & Development
 
-1. Copy `.env.example` to `.env.local` and `infra/local.config.example.json` to `infra/local.config.json` (both gitignored) and populate your Cloudflare account, zone, and tunnel identifiers.
+1. Copy `.env.example` to `.env.local` and `infra/local.config.example.json` to `infra/local.config.json` (both gitignored) and populate your Cloudflare account, zone, and tunnel identifiers. Optionally set `SSO_ACCESS_TEAM_DOMAIN` (defaults to `knownIds.authDomain` in `infra/local.config.json`) to bind `ACCESS_TEAM_DOMAIN` for Cloudflare Access logout/CSP `form-action`.
 2. Run local checks (Node >= 24, Go >= 1.24):
    ```bash
    npm ci

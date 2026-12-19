@@ -16,22 +16,33 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
     steps:
+      - name: Validate release tag
+        run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: npm
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.25.x"
           cache-dependency-path: agent/go.sum
@@ -41,7 +52,7 @@ jobs:
           set -euo pipefail
           bash -n scripts/install.sh
           cd agent
-          go test -v ./...
+          go test -v -race ./...
 
       - name: Build release binaries and checksums
         run: |
@@ -56,8 +67,16 @@ jobs:
           )
           cat dist/SHA256SUMS
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            agent/dist/beyond-home-ssh-agent-linux-*
+            agent/dist/install.sh
+            agent/dist/SHA256SUMS
+
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: beyond-home-ssh-agent-${{ env.RELEASE_TAG }}
           path: agent/dist/*
@@ -69,23 +88,16 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" \
-              agent/dist/beyond-home-ssh-agent-linux-amd64 \
-              agent/dist/beyond-home-ssh-agent-linux-arm64 \
-              agent/dist/beyond-home-ssh-agent-linux-armv7 \
-              agent/dist/beyond-home-ssh-agent-linux-riscv64 \
-              agent/dist/install.sh \
-              agent/dist/SHA256SUMS \
-              --clobber
-          else
-            gh release create "$RELEASE_TAG" \
-              agent/dist/beyond-home-ssh-agent-linux-amd64 \
-              agent/dist/beyond-home-ssh-agent-linux-arm64 \
-              agent/dist/beyond-home-ssh-agent-linux-armv7 \
-              agent/dist/beyond-home-ssh-agent-linux-riscv64 \
-              agent/dist/install.sh \
-              agent/dist/SHA256SUMS \
-              --title "beyond-home-ssh-agent ${RELEASE_TAG}" \
-              --generate-notes \
-              --latest
+            echo "Release ${RELEASE_TAG} already exists; refusing to overwrite immutable release assets." >&2
+            exit 1
           fi
+          gh release create "$RELEASE_TAG" \
+            agent/dist/beyond-home-ssh-agent-linux-amd64 \
+            agent/dist/beyond-home-ssh-agent-linux-arm64 \
+            agent/dist/beyond-home-ssh-agent-linux-armv7 \
+            agent/dist/beyond-home-ssh-agent-linux-riscv64 \
+            agent/dist/install.sh \
+            agent/dist/SHA256SUMS \
+            --title "beyond-home-ssh-agent ${RELEASE_TAG}" \
+            --generate-notes \
+            --latest

@@ -14,6 +14,7 @@ export interface SshLoginSessionCreateInput {
   clientVersion: string;
   publicKey: string;
   agentId?: string | null;
+  agentIp?: string | null;
   ttlMs: number;
 }
 
@@ -25,6 +26,7 @@ export interface SshLoginSessionPublicInfo {
   clientVersion: string;
   publicKey: string;
   agentId?: string | null;
+  agentIp?: string | null;
   status: "pending" | "approved" | "denied" | "consumed" | "expired";
   createdAt: number;
   expiresAt: number;
@@ -113,6 +115,7 @@ export interface Env {
   ISSUER_URL: string;
   RP_ID: string;
   RP_NAME: string;
+  ACCESS_TEAM_DOMAIN?: string;
   OIDC_SIGNING_PRIVATE_JWK: string;
   OIDC_SIGNING_PUBLIC_JWK: string;
   SSO_ENCRYPTION_KEY: string;
@@ -164,6 +167,7 @@ export interface OidcClientRow {
   redirect_uris_json: string;
   require_pkce: number;
   token_endpoint_auth_method?: "client_secret" | "none";
+  allowed_scopes_json?: string;
   created_at: string;
   updated_at: string;
 }
@@ -234,6 +238,7 @@ export interface SshAgentRow {
   name: string;
   allowed_users_csv: string;
   allowed_group_id: string | null;
+  allow_group_root?: number;
   created_by_ip: string | null;
   last_seen_at: string | null;
   last_seen_ip: string | null;

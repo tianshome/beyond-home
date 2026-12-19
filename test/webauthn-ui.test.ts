@@ -216,6 +216,7 @@ describe("QR and UI escaping / CSP invariants", () => {
           expiresAt: 1800003600,
         },
         csrfToken: "csrf-123",
+        accessLogoutUrl: "https://access.example.test/cdn-cgi/access/logout",
       }),
       renderLogoutPage({ user: null, csrfToken: "csrf-123" }),
       renderSshApprovePage({

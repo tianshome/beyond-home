@@ -199,3 +199,54 @@ func TestFormatScopedPrincipal(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateIdpBaseURLAndSanitizeAndRedirects(t *testing.T) {
+	for _, okURL := range []string{
+		"https://auth.example.org",
+		"https://auth.example.org/",
+		"http://127.0.0.1:8787",
+		"http://localhost:8787",
+		"http://[::1]:8787",
+	} {
+		if _, err := ValidateIdpBaseURL(okURL); err != nil {
+			t.Fatalf("ValidateIdpBaseURL(%q) unexpected error: %v", okURL, err)
+		}
+	}
+	for _, badURL := range []string{
+		"",
+		"http://auth.example.org",
+		"https://user:pass@auth.example.org",
+		"https://auth.example.org?foo=bar",
+		"https://auth.example.org#frag",
+		"ftp://auth.example.org",
+	} {
+		if _, err := ValidateIdpBaseURL(badURL); err == nil {
+			t.Fatalf("ValidateIdpBaseURL(%q) expected error, got nil", badURL)
+		}
+	}
+
+	raw := "https://auth.example.org/\x1b]0;pwned\x07\x1b[31mABC\x1b[0m\r\n\x00\x7f"
+	got := SanitizeTerminalText(raw)
+	if strings.ContainsAny(got, "\x1b\x07\x00\x7f\r\n") {
+		t.Fatalf("SanitizeTerminalText left control chars: %q", got)
+	}
+	if strings.Contains(got, "pwned") {
+		t.Fatalf("SanitizeTerminalText left OSC payload: %q", got)
+	}
+	if !strings.Contains(got, "https://auth.example.org/ABC") {
+		t.Fatalf("SanitizeTerminalText mangled normal text: %q", got)
+	}
+
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTarget.URL, http.StatusFound)
+	}))
+	defer redirector.Close()
+	hc := NewHardenedHTTPClient(0, 2, 2)
+	if _, err := hc.Get(redirector.URL); err == nil {
+		t.Fatalf("NewHardenedHTTPClient must refuse HTTP redirects")
+	}
+}

@@ -118,10 +118,20 @@ function expandHome(inputPath: string): string {
 
 function normalizeBaseUrl(raw: string): string {
   const url = new URL(raw);
-  if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new Error(`Unsupported URL protocol: ${url.protocol}`);
+  if (url.username || url.password) {
+    throw new Error("Base URL must not contain embedded credentials.");
   }
-  return raw.replace(/\/+$/g, "");
+  if (url.protocol === "https:") {
+    return raw.replace(/\/+$/g, "");
+  }
+  if (url.protocol === "http:") {
+    const host = url.hostname.toLowerCase();
+    if (host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1") {
+      return raw.replace(/\/+$/g, "");
+    }
+    throw new Error(`Refusing insecure http:// URL for non-loopback host: ${host}`);
+  }
+  throw new Error(`Unsupported URL protocol: ${url.protocol}`);
 }
 
 function certPathFor(keyPath: string): string {
@@ -265,6 +275,7 @@ async function cmdLogin(flags: Record<string, string>): Promise<void> {
 
   const authRes = await fetch(`${baseUrl}/oauth2/device_authorization`, {
     method: "POST",
+    redirect: "error",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: authBody.toString(),
   });
@@ -305,6 +316,7 @@ async function cmdLogin(flags: Record<string, string>): Promise<void> {
 
     const tokenRes = await fetch(`${baseUrl}/oauth2/token`, {
       method: "POST",
+      redirect: "error",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: pollBody.toString(),
     });
@@ -348,6 +360,7 @@ async function cmdLogin(flags: Record<string, string>): Promise<void> {
 
   const signRes = await fetch(`${baseUrl}/api/ssh/sign`, {
     method: "POST",
+    redirect: "error",
     headers: {
       Authorization: `Bearer ${accessToken}`,
       "Content-Type": "application/json",
@@ -435,7 +448,7 @@ function cmdLogout(flags: Record<string, string>): void {
 
 async function cmdCaPub(flags: Record<string, string>): Promise<void> {
   const baseUrl = normalizeBaseUrl(flags.url ?? DEFAULT_BASE_URL);
-  const res = await fetch(`${baseUrl}/api/ssh/ca.pub`);
+  const res = await fetch(`${baseUrl}/api/ssh/ca.pub`, { redirect: "error" });
   if (!res.ok) {
     throw new Error(`Failed to fetch CA public key: HTTP ${res.status}`);
   }

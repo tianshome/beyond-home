@@ -20,21 +20,33 @@ function resolveD1DatabaseId(): string | undefined {
   return undefined;
 }
 
-function resolveIdpConfig(): { idpDomain: string; idpBaseUrl: string } {
+function resolveIdpConfig(): {
+  idpDomain: string;
+  idpBaseUrl: string;
+  accessTeamDomain: string;
+} {
   let localDomain: string | undefined;
   let localBaseUrl: string | undefined;
+  let localAccessTeamDomain: string | undefined;
   const localConfigPath = new URL("./infra/local.config.json", import.meta.url);
   if (existsSync(localConfigPath)) {
     try {
       const parsed = JSON.parse(readFileSync(localConfigPath, "utf8")) as {
         idpDomain?: unknown;
         idpBaseUrl?: unknown;
+        knownIds?: { authDomain?: unknown };
       };
       if (typeof parsed.idpDomain === "string" && parsed.idpDomain.trim().length > 0) {
         localDomain = parsed.idpDomain.trim();
       }
       if (typeof parsed.idpBaseUrl === "string" && parsed.idpBaseUrl.trim().length > 0) {
         localBaseUrl = parsed.idpBaseUrl.trim().replace(/\/+$/, "");
+      }
+      if (
+        typeof parsed.knownIds?.authDomain === "string" &&
+        parsed.knownIds.authDomain.trim().length > 0
+      ) {
+        localAccessTeamDomain = parsed.knownIds.authDomain.trim();
       }
     } catch {
       // Fall through to defaults if local.config.json is malformed.
@@ -45,11 +57,16 @@ function resolveIdpConfig(): { idpDomain: string; idpBaseUrl: string } {
     process.env.SSO_ISSUER_URL?.trim().replace(/\/+$/, "") ||
     localBaseUrl ||
     `https://${idpDomain}`;
-  return { idpDomain, idpBaseUrl };
+  const rawTeamDomain =
+    process.env.SSO_ACCESS_TEAM_DOMAIN?.trim() || localAccessTeamDomain || "";
+  const accessTeamDomain = rawTeamDomain
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/+$/, "");
+  return { idpDomain, idpBaseUrl, accessTeamDomain };
 }
 
 const d1DatabaseId = resolveD1DatabaseId();
-const { idpDomain, idpBaseUrl } = resolveIdpConfig();
+const { idpDomain, idpBaseUrl, accessTeamDomain } = resolveIdpConfig();
 
 export default defineConfig({
   worker: {
@@ -83,6 +100,7 @@ export default defineConfig({
       ISSUER_URL: bindings.text(idpBaseUrl),
       RP_ID: bindings.text(idpDomain),
       RP_NAME: bindings.text("j7n Zero-Trust SSO"),
+      ACCESS_TEAM_DOMAIN: bindings.text(accessTeamDomain),
       OIDC_SIGNING_PRIVATE_JWK: bindings.secret(),
       OIDC_SIGNING_PUBLIC_JWK: bindings.secret(),
       SSO_ENCRYPTION_KEY: bindings.secret(),

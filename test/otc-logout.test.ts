@@ -190,7 +190,8 @@ async function createOtcTestHarness() {
   const s2 = readFileSync(new URL("../migrations/0002_ssh_ca.sql", import.meta.url), "utf8");
   const s3 = readFileSync(new URL("../migrations/0003_one_time_codes.sql", import.meta.url), "utf8");
   const s4 = readFileSync(new URL("../migrations/0004_ssh_agents.sql", import.meta.url), "utf8");
-  const db = new SqliteD1Mock(`${s1}\n${s2}\n${s3}\n${s4}`);
+  const s5 = readFileSync(new URL("../migrations/0005_security_hardening.sql", import.meta.url), "utf8");
+  const db = new SqliteD1Mock(`${s1}\n${s2}\n${s3}\n${s4}\n${s5}`);
   const coord = new MemoryCoordinatorNamespace();
 
   const oidcKp = await crypto.subtle.generateKey(
@@ -219,6 +220,7 @@ async function createOtcTestHarness() {
     ISSUER_URL: "https://auth.example.org",
     RP_ID: "auth.example.org",
     RP_NAME: "j7n Zero-Trust SSO",
+    ACCESS_TEAM_DOMAIN: "access.example.test",
     OIDC_SIGNING_PRIVATE_JWK: JSON.stringify(privJwk),
     OIDC_SIGNING_PUBLIC_JWK: JSON.stringify(pubJwk),
     SSO_ENCRYPTION_KEY: encryptionKey,
@@ -780,9 +782,13 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
       h.env,
     );
     assert.equal(ssoOnlyLogout.status, 200);
-    assert.deepEqual(await ssoOnlyLogout.json(), { ok: true, redirectTo: "/" });
+    assert.deepEqual(await ssoOnlyLogout.json(), {
+      ok: true,
+      redirectTo: "/login?logged_out=1",
+      accessLogoutUrl: null,
+    });
 
-    // Full logout with includeAccess: true returns bare Cloudflare Access logout URL (NO returnTo)
+    // Full logout with includeAccess: true returns bare configured Access logout URL (NO returnTo)
     const accessLogout = await worker.fetch(
       new Request("https://auth.example.org/logout", {
         method: "POST",
@@ -799,7 +805,8 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
     assert.equal(accessLogout.status, 200);
     assert.deepEqual(await accessLogout.json(), {
       ok: true,
-      redirectTo: "https://tianshome.cloudflareaccess.com/cdn-cgi/access/logout",
+      redirectTo: "https://access.example.test/cdn-cgi/access/logout",
+      accessLogoutUrl: "https://access.example.test/cdn-cgi/access/logout",
     });
 
     // Also verify form-encoded include_access=1 redirects 302 directly to Access logout
@@ -817,7 +824,36 @@ describe("One-Time Codes (untrusted device), isolation, remote logout, and Acces
     assert.equal(formLogout.status, 302);
     assert.equal(
       formLogout.headers.get("Location"),
-      "https://tianshome.cloudflareaccess.com/cdn-cgi/access/logout",
+      "https://access.example.test/cdn-cgi/access/logout",
     );
+
+    // When ACCESS_TEAM_DOMAIN is unset, CSP omits external form-action and logout falls back locally
+    const envNoAccess: Env = { ...h.env, ACCESS_TEAM_DOMAIN: "" };
+    const noAccessPage = await worker.fetch(new Request("https://auth.example.org/logout"), envNoAccess);
+    assert.equal(noAccessPage.status, 200);
+    const noAccessCsp = noAccessPage.headers.get("Content-Security-Policy") ?? "";
+    assert.ok(noAccessCsp.includes("form-action 'self'"));
+    assert.ok(!noAccessCsp.includes("cloudflareaccess.com"));
+    const noAccessJar = mergeCookies({}, noAccessPage);
+    const noAccessCsrf = noAccessJar["__Host-csrf"] ?? "";
+    const noAccessLogout = await worker.fetch(
+      new Request("https://auth.example.org/logout", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "X-CSRF-Token": noAccessCsrf,
+          Cookie: cookieHeader(noAccessJar),
+        },
+        body: JSON.stringify({ includeAccess: true }),
+      }),
+      envNoAccess,
+    );
+    assert.equal(noAccessLogout.status, 200);
+    assert.deepEqual(await noAccessLogout.json(), {
+      ok: true,
+      redirectTo: "/login?logged_out=1",
+      accessLogoutUrl: null,
+    });
   });
 });

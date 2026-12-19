@@ -5,11 +5,14 @@ package linking
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,7 +27,86 @@ const DefaultPollWaitMs = 20000
 var (
 	agentIDRe  = regexp.MustCompile(`^[a-z2-9]{8,32}$`)
 	usernameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,32}$`)
+	ansiCSIRe  = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	ansiOSCRe  = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 )
+
+// ValidateIdpBaseURL enforces HTTPS for IdP endpoints (allowing plain HTTP only
+// for localhost / loopback IPs used in local testing) and rejects userinfo, query,
+// and fragment components.
+func ValidateIdpBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return "", errors.New("IdP base URL is required")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid IdP base URL: %w", err)
+	}
+	if u.Host == "" {
+		return "", errors.New("IdP base URL must include a host")
+	}
+	if u.User != nil {
+		return "", errors.New("IdP base URL must not contain userinfo")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("IdP base URL must not contain query or fragment components")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "https" {
+		return trimmed, nil
+	}
+	if scheme == "http" {
+		host := strings.ToLower(u.Hostname())
+		if host == "localhost" {
+			return trimmed, nil
+		}
+		if addr, parseErr := netip.ParseAddr(host); parseErr == nil && addr.IsLoopback() {
+			return trimmed, nil
+		}
+		return "", fmt.Errorf("IdP base URL must use https:// (got http:// for non-loopback host %q)", host)
+	}
+	return "", fmt.Errorf("IdP base URL must use https:// (got scheme %q)", u.Scheme)
+}
+
+// NewHardenedHTTPClient creates an HTTP client enforcing TLS 1.2+ and refusing redirects.
+func NewHardenedHTTPClient(timeout time.Duration, maxIdle, maxIdlePerHost int) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return errors.New("HTTP redirects are disabled for IdP requests")
+		},
+		Transport: &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			MaxIdleConns:        maxIdle,
+			MaxIdleConnsPerHost: maxIdlePerHost,
+			IdleConnTimeout:     60 * time.Second,
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+			},
+		},
+	}
+}
+
+// SanitizeTerminalText strips ANSI CSI/OSC escape sequences and C0/DEL/C1 control
+// characters so untrusted server strings cannot inject terminal escapes.
+func SanitizeTerminalText(s string) string {
+	cleaned := ansiOSCRe.ReplaceAllString(s, "")
+	cleaned = ansiCSIRe.ReplaceAllString(cleaned, "")
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	for _, r := range cleaned {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
 
 // FormatScopedPrincipal formats an OpenSSH host-scoped principal for a linked agent.
 func FormatScopedPrincipal(agentID, username string) (string, error) {
@@ -130,9 +212,9 @@ func postJSON(ctx context.Context, client *http.Client, url string, reqBody any,
 // RunLink initiates an interactive link session, prints a QR code + URL to cfg.Output,
 // and long-polls until the browser approves, denies, or expires the request.
 func RunLink(ctx context.Context, cfg LinkConfig) (*LinkResult, error) {
-	baseURL := strings.TrimRight(strings.TrimSpace(cfg.IdpBaseURL), "/")
-	if baseURL == "" {
-		return nil, errors.New("IdP base URL is required")
+	baseURL, err := ValidateIdpBaseURL(cfg.IdpBaseURL)
+	if err != nil {
+		return nil, err
 	}
 	routerName := strings.TrimSpace(cfg.RouterName)
 	if routerName == "" {
@@ -158,15 +240,7 @@ func RunLink(ctx context.Context, cfg LinkConfig) (*LinkResult, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{
-			Timeout: 30 * time.Second,
-			Transport: &http.Transport{
-				Proxy:               http.ProxyFromEnvironment,
-				MaxIdleConns:        4,
-				MaxIdleConnsPerHost: 2,
-				IdleConnTimeout:     30 * time.Second,
-			},
-		}
+		client = NewHardenedHTTPClient(30*time.Second, 4, 2)
 	}
 	out := cfg.Output
 	if out == nil {
@@ -183,7 +257,7 @@ func RunLink(ctx context.Context, cfg LinkConfig) (*LinkResult, error) {
 	}
 	if status != http.StatusCreated || created.Code == "" || created.URL == "" || created.PollToken == "" {
 		if created.Error != "" {
-			return nil, fmt.Errorf("start link session failed (HTTP %d): %s", status, created.Error)
+			return nil, fmt.Errorf("start link session failed (HTTP %d): %s", status, SanitizeTerminalText(created.Error))
 		}
 		return nil, fmt.Errorf("start link session failed (HTTP %d)", status)
 	}
@@ -193,12 +267,15 @@ func RunLink(ctx context.Context, cfg LinkConfig) (*LinkResult, error) {
 		expiresIn = 300
 	}
 
-	fmt.Fprintf(out, "\nLink this SSH agent (%s) in your browser:\n\n", routerName)
-	if qrText, qrErr := qr.RenderANSI(created.URL, "  ", "\n", cfg.AnsiColor); qrErr == nil {
+	safeURL := SanitizeTerminalText(created.URL)
+	safeCode := SanitizeTerminalText(created.Code)
+	safeRouter := SanitizeTerminalText(routerName)
+	fmt.Fprintf(out, "\nLink this SSH agent (%s) in your browser:\n\n", safeRouter)
+	if qrText, qrErr := qr.RenderANSI(safeURL, "  ", "\n", cfg.AnsiColor); qrErr == nil {
 		fmt.Fprintf(out, "%s\n", qrText)
 	}
 	fmt.Fprintf(out, "  %s\n\nCode: %s (expires in %ds)\nWaiting for browser approval...\n",
-		created.URL, created.Code, expiresIn)
+		safeURL, safeCode, expiresIn)
 
 	deadline := time.Now().Add(time.Duration(expiresIn) * time.Second)
 	for {
@@ -223,7 +300,7 @@ func RunLink(ctx context.Context, cfg LinkConfig) (*LinkResult, error) {
 		}
 		if wStatus != http.StatusOK {
 			if wr.Error != "" {
-				return nil, fmt.Errorf("link session invalid (HTTP %d): %s", wStatus, wr.Error)
+				return nil, fmt.Errorf("link session invalid (HTTP %d): %s", wStatus, SanitizeTerminalText(wr.Error))
 			}
 			return nil, fmt.Errorf("link session invalid (HTTP %d)", wStatus)
 		}
@@ -233,7 +310,7 @@ func RunLink(ctx context.Context, cfg LinkConfig) (*LinkResult, error) {
 			continue
 		case "approved":
 			if !agentIDRe.MatchString(wr.AgentID) {
-				return nil, fmt.Errorf("IdP returned invalid agentId %q", wr.AgentID)
+				return nil, fmt.Errorf("IdP returned invalid agentId %q", SanitizeTerminalText(wr.AgentID))
 			}
 			if strings.TrimSpace(wr.Token) == "" {
 				return nil, errors.New("IdP returned an empty agent token")
@@ -241,12 +318,12 @@ func RunLink(ctx context.Context, cfg LinkConfig) (*LinkResult, error) {
 			return &LinkResult{
 				AgentID:          wr.AgentID,
 				Token:            strings.TrimSpace(wr.Token),
-				Name:             wr.Name,
-				Hostname:         wr.Hostname,
+				Name:             SanitizeTerminalText(wr.Name),
+				Hostname:         SanitizeTerminalText(wr.Hostname),
 				AllowedUsers:     wr.AllowedUsers,
-				OwnerEmail:       wr.OwnerEmail,
-				AllowedGroupID:   wr.AllowedGroupID,
-				AllowedGroupName: wr.AllowedGroupName,
+				OwnerEmail:       SanitizeTerminalText(wr.OwnerEmail),
+				AllowedGroupID:   SanitizeTerminalText(wr.AllowedGroupID),
+				AllowedGroupName: SanitizeTerminalText(wr.AllowedGroupName),
 			}, nil
 		case "denied":
 			return nil, errors.New("SSH agent link request was denied")
