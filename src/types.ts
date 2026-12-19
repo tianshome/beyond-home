@@ -13,6 +13,7 @@ export interface SshLoginSessionCreateInput {
   clientIp: string;
   clientVersion: string;
   publicKey: string;
+  agentId?: string | null;
   ttlMs: number;
 }
 
@@ -23,6 +24,26 @@ export interface SshLoginSessionPublicInfo {
   clientIp: string;
   clientVersion: string;
   publicKey: string;
+  agentId?: string | null;
+  status: "pending" | "approved" | "denied" | "consumed" | "expired";
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface SshAgentLinkCreateInput {
+  code: string;
+  pollTokenHash: string;
+  routerName: string;
+  allowedUsersCsv: string;
+  agentIp: string;
+  ttlMs: number;
+}
+
+export interface SshAgentLinkPublicInfo {
+  code: string;
+  routerName: string;
+  allowedUsersCsv: string;
+  agentIp: string;
   status: "pending" | "approved" | "denied" | "consumed" | "expired";
   createdAt: number;
   expiresAt: number;
@@ -52,6 +73,18 @@ export interface AuthCoordinatorStub {
     resultJson: string | null,
   ): Promise<boolean>;
   waitSshSession(
+    code: string,
+    pollTokenHash: string,
+    waitMs: number,
+  ): Promise<SshLoginSessionWaitResult>;
+  createSshLinkSession(input: SshAgentLinkCreateInput): Promise<boolean>;
+  getSshLinkSession(code: string): Promise<SshAgentLinkPublicInfo | null>;
+  resolveSshLinkSession(
+    code: string,
+    decision: "approved" | "denied",
+    resultJson: string | null,
+  ): Promise<boolean>;
+  waitSshLinkSession(
     code: string,
     pollTokenHash: string,
     waitMs: number,
@@ -190,6 +223,31 @@ export interface SshCertAuditRow {
   revoked_at: string | null;
   revoke_reason: string | null;
   created_at: string;
+}
+
+export interface SshAgentRow {
+  id: string;
+  token_hash: string;
+  token_prefix: string;
+  owner_user_id: string;
+  hostname: string;
+  name: string;
+  allowed_users_csv: string;
+  allowed_group_id: string | null;
+  created_by_ip: string | null;
+  last_seen_at: string | null;
+  last_seen_ip: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SshAgentDetailRow extends SshAgentRow {
+  owner_email: string;
+  owner_display_name: string;
+  owner_status: "active" | "disabled";
+  allowed_group_name: string | null;
+  owner_still_in_group: number;
 }
 
 export interface InviteTokenRow {

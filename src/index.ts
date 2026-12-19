@@ -25,38 +25,53 @@ import {
   countUnusedRecoveryCodes,
   createOneTimeCode,
   createSession,
+  createSshAgent,
   decideDeviceCode,
   deleteOtherUserSessions,
   deleteSessionByHash,
+  deleteSshAgentHard,
   deleteUserSessionById,
   ensureGroup,
   findActiveSession,
+  findActiveSshAgentByTokenHash,
   findCredentialById,
   findDeviceCodeByUserHash,
   findOidcClient,
   findOneTimeCodeByHash,
+  findSshAgentDetailById,
   findSshCertBySerial,
   findUserById,
   findUserByIdentifier,
   findValidInviteToken,
   getChallengeCoordinator,
   getIpCoordinator,
+  getSshLinkCoordinator,
   getSshSessionCoordinator,
   getUserCoordinator,
   getUserGroups,
+  getUserGroupsWithDetails,
+  hasAnyActiveSshAgents,
   listActiveUserSessions,
+  listGroupSharedSshAgentsForUser,
   listOneTimeCodesAdmin,
   listRevokedSshSerials,
   listSshCertAudits,
   listUserCredentials,
   listUserOneTimeCodes,
+  listUserOwnedSshAgents,
   markInviteTokenUsed,
+  normalizeAllowedUsersInput,
+  parseAllowedUsersCsv,
   parseJsonStringArray,
   replaceRecoveryCodes,
   revokeOneTimeCode,
   revokeSshCertBySerial,
+  revokeUserSshAgent,
+  touchSshAgentLastSeen,
   updateSshCertKeyId,
   updateTotpLastStepIfGreater,
+  updateUserSshAgent,
+  userBelongsToGroupId,
   writeAuditLog,
 } from "./db.ts";
 import {
@@ -73,10 +88,12 @@ import {
   SSH_AGENT_CERT_TTL_SECONDS,
   SSH_AGENT_SESSION_TTL_SECONDS,
   buildCertKeyId,
+  buildLinkedAgentPrincipal,
   clampSshCertTtl,
   computeOpenSshFingerprint,
   formatOpenSshEd25519Pubkey,
   generateDeviceUserCode,
+  generateSshAgentId,
   importEd25519CaKeys,
   isFreshMfaSession,
   normalizeUserCode,
@@ -103,11 +120,22 @@ import {
   renderLogoutPage,
   renderQrSvg,
   renderSshApprovePage,
+  renderSshLinkPage,
   type ActiveSessionSummary,
   type CredentialSummary,
+  type GroupSummary,
   type OtcSummary,
+  type SshAgentSummary,
 } from "./ui.ts";
-import type { Env, OneTimeCodeWithSessionRow, SessionRow, UserRow } from "./types.ts";
+import type {
+  Env,
+  GroupRow,
+  OneTimeCodeWithSessionRow,
+  SessionRow,
+  SshAgentDetailRow,
+  SshAgentRow,
+  UserRow,
+} from "./types.ts";
 import {
   createCredentialRegistrationOptions,
   createPasskeyAuthOptions,
@@ -200,6 +228,71 @@ function toActiveSessionSummaries(rows: SessionRow[], currentSessionId: string):
     createdAt: row.created_at,
     expiresAt: row.expires_at,
   }));
+}
+
+function toGroupSummaries(rows: GroupRow[]): GroupSummary[] {
+  return rows.map((row) => ({ id: row.id, name: row.name }));
+}
+
+function toSshAgentSummary(row: SshAgentDetailRow): SshAgentSummary {
+  return {
+    id: row.id,
+    tokenPrefix: row.token_prefix,
+    hostname: row.hostname,
+    name: row.name,
+    allowedUsers: parseAllowedUsersCsv(row.allowed_users_csv),
+    allowedGroupId: row.allowed_group_id,
+    allowedGroupName: row.allowed_group_name,
+    ownerEmail: row.owner_email,
+    ownerDisplayName: row.owner_display_name,
+    ownerStillInGroup: row.owner_still_in_group === 1,
+    lastSeenAt: row.last_seen_at,
+    lastSeenIp: row.last_seen_ip,
+    createdAt: row.created_at,
+  };
+}
+
+type AuthenticatedSshAgent =
+  | { mode: "linked"; agent: SshAgentRow }
+  | { mode: "global" };
+
+const agentAuthByRequest = new WeakMap<Request, AuthenticatedSshAgent>();
+
+async function authorizeUserForLinkedAgent(
+  db: Env["DB"],
+  userId: string,
+  agentId: string,
+): Promise<
+  | { ok: true; agent: SshAgentDetailRow; accessGrantLabel: string }
+  | { ok: false; status: 403 | 404; error: string; agent?: SshAgentDetailRow }
+> {
+  const agent = await findSshAgentDetailById(db, agentId);
+  if (!agent || agent.revoked_at || agent.owner_status !== "active") {
+    return {
+      ok: false,
+      status: 404,
+      error: "This SSH agent has been revoked or is no longer active.",
+    };
+  }
+  if (agent.owner_user_id === userId) {
+    return { ok: true, agent, accessGrantLabel: "Owner" };
+  }
+  if (agent.allowed_group_id && agent.owner_still_in_group === 1) {
+    const grp = await userBelongsToGroupId(db, userId, agent.allowed_group_id);
+    if (grp) {
+      return {
+        ok: true,
+        agent,
+        accessGrantLabel: `Group: ${agent.allowed_group_name ?? grp.name}`,
+      };
+    }
+  }
+  return {
+    ok: false,
+    status: 403,
+    error: "You do not have permission to approve logins for this SSH agent.",
+    agent,
+  };
 }
 
 const CSP_HEADER =
@@ -347,9 +440,11 @@ async function issueSignedSshCertificate(
     groups: string[];
     amr: string[];
     authTime: number;
-    issuedVia: "device-cli" | "portal" | "admin-api" | "router-agent";
+    issuedVia: "device-cli" | "portal" | "admin-api" | "router-agent" | "linked-agent";
     publicKey: string;
     requestedPrincipals?: string[];
+    agentScopedPrincipals?: string[];
+    agentId?: string;
     ttlSeconds?: number;
     enforceFreshMfaForAdmin: boolean;
     routerName?: string;
@@ -366,16 +461,25 @@ async function issueSignedSshCertificate(
     };
   }
 
-  const authz = resolveAuthorizedPrincipals(
-    opts.groups,
-    opts.user.username,
-    opts.requestedPrincipals,
-  );
-  if (!authz.ok) {
-    return { status: 403, body: { error: authz.error } };
+  let principals: string[];
+  let isAdminGrant: boolean;
+  if (opts.agentScopedPrincipals && opts.agentScopedPrincipals.length > 0) {
+    principals = opts.agentScopedPrincipals;
+    isAdminGrant = false;
+  } else {
+    const authz = resolveAuthorizedPrincipals(
+      opts.groups,
+      opts.user.username,
+      opts.requestedPrincipals,
+    );
+    if (!authz.ok) {
+      return { status: 403, body: { error: authz.error } };
+    }
+    principals = authz.principals;
+    isAdminGrant = authz.isAdminGrant;
   }
 
-  if (opts.enforceFreshMfaForAdmin && authz.isAdminGrant && !isFreshMfaSession(opts.authTime, opts.amr)) {
+  if (opts.enforceFreshMfaForAdmin && isAdminGrant && !isFreshMfaSession(opts.authTime, opts.amr)) {
     return {
       status: 403,
       body: {
@@ -393,7 +497,7 @@ async function issueSignedSshCertificate(
 
   const serial = await allocateSshCertAuditRow(c.env.DB, {
     userId: opts.user.id,
-    principals: authz.principals,
+    principals,
     pubkeyFingerprint: fingerprint,
     amr: opts.amr,
     issuedVia: opts.issuedVia,
@@ -408,6 +512,7 @@ async function issueSignedSshCertificate(
     issuedVia: opts.issuedVia,
     serial,
     routerName: opts.routerName,
+    agentId: opts.agentId,
   });
   await updateSshCertKeyId(c.env.DB, serial, keyId);
 
@@ -423,11 +528,11 @@ async function issueSignedSshCertificate(
       caPubkeyRaw,
       serial: BigInt(serial),
       keyId,
-      principals: authz.principals,
+      principals,
       ttlSeconds: ttl,
       clockSkewSeconds: 60,
-      allowAgentForwarding: authz.isAdminGrant,
-      allowPortForwarding: authz.isAdminGrant,
+      allowAgentForwarding: isAdminGrant,
+      allowPortForwarding: isAdminGrant,
       allowX11Forwarding: false,
       nowSeconds,
     });
@@ -444,10 +549,11 @@ async function issueSignedSshCertificate(
     ipAddress: getClientIp(c),
     metadata: {
       serial,
-      principals: authz.principals,
+      principals,
       fingerprint,
       issuedVia: opts.issuedVia,
       validBefore: signed.validBefore,
+      ...(opts.agentId ? { agentId: opts.agentId } : {}),
       ...(opts.routerName ? { routerName: opts.routerName } : {}),
       ...(opts.sshClientIp ? { sshClientIp: opts.sshClientIp } : {}),
     },
@@ -561,14 +667,33 @@ async function requireAdminBearer(c: AppContext): Promise<boolean> {
   return constantTimeEqual(candidateHash, c.env.ADMIN_API_TOKEN_HASH);
 }
 
-async function requireSshAgentBearer(c: AppContext): Promise<"ok" | "unconfigured" | "unauthorized"> {
-  const expectedHash = c.env.SSH_AGENT_TOKEN_HASH;
-  if (!expectedHash) return "unconfigured";
+async function authenticateSshAgent(
+  c: AppContext,
+): Promise<
+  | { status: "ok"; auth: AuthenticatedSshAgent }
+  | { status: "unconfigured" | "unauthorized" }
+> {
   const auth = c.req.header("authorization") ?? "";
   const match = /^Bearer\s+(\S+)\s*$/i.exec(auth);
-  if (!match || !match[1]) return "unauthorized";
+  if (!match || !match[1]) {
+    if (!c.env.SSH_AGENT_TOKEN_HASH && !(await hasAnyActiveSshAgents(c.env.DB))) {
+      return { status: "unconfigured" };
+    }
+    return { status: "unauthorized" };
+  }
   const candidateHash = await sha256Hex(match[1]);
-  return (await constantTimeEqual(candidateHash, expectedHash)) ? "ok" : "unauthorized";
+  const linkedAgent = await findActiveSshAgentByTokenHash(c.env.DB, candidateHash);
+  if (linkedAgent) {
+    return { status: "ok", auth: { mode: "linked", agent: linkedAgent } };
+  }
+  const expectedHash = c.env.SSH_AGENT_TOKEN_HASH;
+  if (expectedHash && (await constantTimeEqual(candidateHash, expectedHash))) {
+    return { status: "ok", auth: { mode: "global" } };
+  }
+  if (!expectedHash && !(await hasAnyActiveSshAgents(c.env.DB))) {
+    return { status: "unconfigured" };
+  }
+  return { status: "unauthorized" };
 }
 
 async function readJsonBody<T>(c: AppContext): Promise<T | null> {
@@ -661,13 +786,18 @@ app.use("/api/ssh/web/*", async (c, next) => {
 });
 
 app.use("/api/ssh/agent/*", async (c, next) => {
-  const status = await requireSshAgentBearer(c);
-  if (status === "unconfigured") {
+  if (c.req.path.startsWith("/api/ssh/agent/link/")) {
+    await next();
+    return;
+  }
+  const result = await authenticateSshAgent(c);
+  if (result.status === "unconfigured") {
     return c.json({ error: "SSH agent endpoint is not configured." }, 503);
   }
-  if (status !== "ok") {
+  if (result.status !== "ok") {
     return c.json({ error: "Unauthorized" }, 401);
   }
+  agentAuthByRequest.set(c.req.raw, result.auth);
   await next();
 });
 
@@ -1034,12 +1164,15 @@ app.get("/account", async (c) => {
     return c.redirect("/login", 302);
   }
   const csrfToken = ensureCsrfCookie(c);
-  const [groups, creds, otcs, sessions] = await Promise.all([
-    getUserGroups(c.env.DB, user.id),
+  const [groupRows, creds, otcs, sessions, ownedAgents, sharedAgents] = await Promise.all([
+    getUserGroupsWithDetails(c.env.DB, user.id),
     listUserCredentials(c.env.DB, user.id),
     listUserOneTimeCodes(c.env.DB, user.id, 20),
     listActiveUserSessions(c.env.DB, user.id),
+    listUserOwnedSshAgents(c.env.DB, user.id),
+    listGroupSharedSshAgentsForUser(c.env.DB, user.id),
   ]);
+  const groups = groupRows.map((g) => g.name);
   return htmlResponse(
     c,
     200,
@@ -1056,6 +1189,10 @@ app.get("/account", async (c) => {
       currentSessionId: ssoSession.id,
       oneTimeCodes: toOtcSummaries(otcs),
       activeSessions: toActiveSessionSummaries(sessions, ssoSession.id),
+      issuerUrl: getExpectedOrigin(c.env),
+      userGroupOptions: toGroupSummaries(groupRows),
+      ownedSshAgents: ownedAgents.map(toSshAgentSummary),
+      sharedSshAgents: sharedAgents.map(toSshAgentSummary),
     }),
   );
 });
@@ -1660,7 +1797,8 @@ app.post("/api/auth/otc/verify", async (c) => {
       safeReturn &&
       !safeReturn.startsWith("/account") &&
       !safeReturn.startsWith("/enroll") &&
-      !safeReturn.startsWith("/device")
+      !safeReturn.startsWith("/device") &&
+      !safeReturn.startsWith("/ssh")
     ) {
       redirectTo = safeInternalRedirect(safeReturn);
     }
@@ -2452,7 +2590,105 @@ app.get("/api/ssh/revoked-serials", async (c) => {
 
 const IDENT_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 
+app.post("/api/ssh/agent/link/start", async (c) => {
+  const ip = getClientIp(c);
+  const rl = await getIpCoordinator(c.env, ip).checkRateLimit("ssh_agent_link_start", 10, 600_000);
+  if (!rl.allowed) {
+    return c.json({ error: "Rate limit exceeded for SSH agent linking." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
+
+  const body = await readJsonBody<{
+    routerName?: string;
+    allowedUsers?: string[] | string;
+  }>(c);
+  const routerName = body?.routerName?.trim() ?? "";
+  if (!IDENT_RE.test(routerName)) {
+    return c.json({ error: "Invalid routerName." }, 400);
+  }
+  const allowedParsed = normalizeAllowedUsersInput(body?.allowedUsers);
+  if (!allowedParsed.ok) {
+    return c.json({ error: allowedParsed.error }, 400);
+  }
+
+  const ttlMs = SSH_AGENT_SESSION_TTL_SECONDS * 1000;
+  let userCode = "";
+  let pollToken = "";
+  let created = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    userCode = generateDeviceUserCode();
+    const normCode = normalizeUserCode(userCode);
+    pollToken = randomToken(32);
+    const pollTokenHash = await sha256Hex(pollToken);
+    const coord = getSshLinkCoordinator(c.env, normCode);
+    created = await coord.createSshLinkSession({
+      code: normCode,
+      pollTokenHash,
+      routerName,
+      allowedUsersCsv: allowedParsed.csv,
+      agentIp: ip.slice(0, 64),
+      ttlMs,
+    });
+    if (created) break;
+  }
+  if (!created) {
+    return c.json({ error: "Failed to allocate unique agent linking code." }, 503);
+  }
+
+  const issuer = getExpectedOrigin(c.env);
+  return c.json(
+    {
+      code: userCode,
+      url: `${issuer}/ssh/link/${userCode}`,
+      pollToken,
+      expiresIn: SSH_AGENT_SESSION_TTL_SECONDS,
+    },
+    201,
+    { "Cache-Control": "no-store" },
+  );
+});
+
+app.post("/api/ssh/agent/link/wait", async (c) => {
+  const body = await readJsonBody<{
+    code?: string;
+    pollToken?: string;
+    waitMs?: number;
+  }>(c);
+  const normCode = normalizeUserCode(body?.code?.trim() ?? "");
+  const pollToken = body?.pollToken?.trim() ?? "";
+  if (normCode.length < 6 || !pollToken) {
+    return c.json({ error: "Valid code and pollToken are required." }, 400);
+  }
+  const waitMs =
+    typeof body?.waitMs === "number" && Number.isFinite(body.waitMs)
+      ? Math.min(Math.max(Math.floor(body.waitMs), 0), 20_000)
+      : 20_000;
+
+  const coord = getSshLinkCoordinator(c.env, normCode);
+  const result = await coord.waitSshLinkSession(normCode, await sha256Hex(pollToken), waitMs);
+  if (result.status === "unauthorized") {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  if (result.status === "not_found") {
+    return c.json({ error: "SSH agent link session not found or already consumed." }, 404);
+  }
+  if (result.status === "approved") {
+    try {
+      const parsed = JSON.parse(result.resultJson ?? "{}") as Record<string, unknown>;
+      return c.json({ status: "approved", ...parsed }, 200, { "Cache-Control": "no-store" });
+    } catch {
+      return c.json({ error: "Corrupt SSH agent link payload." }, 500);
+    }
+  }
+  return c.json({ status: result.status }, 200, { "Cache-Control": "no-store" });
+});
+
 app.post("/api/ssh/agent/session", async (c) => {
+  const agentAuth = agentAuthByRequest.get(c.req.raw);
+  if (!agentAuth) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
   const body = await readJsonBody<{
     routerName?: string;
     targetUser?: string;
@@ -2484,7 +2720,23 @@ app.post("/api/ssh/agent/session", async (c) => {
     );
   }
 
-  const rl = await getIpCoordinator(c.env, `router:${routerName}`).checkRateLimit(
+  let agentId: string | null = null;
+  let effectiveRouterName = routerName;
+  if (agentAuth.mode === "linked") {
+    const allowedUsers = parseAllowedUsersCsv(agentAuth.agent.allowed_users_csv);
+    if (!allowedUsers.includes(targetUser)) {
+      return c.json(
+        { error: `Account "${targetUser}" is not allowed on this linked SSH agent.` },
+        403,
+      );
+    }
+    agentId = agentAuth.agent.id;
+    effectiveRouterName = agentAuth.agent.name || agentAuth.agent.hostname || routerName;
+    await touchSshAgentLastSeen(c.env.DB, agentAuth.agent.id, getClientIp(c));
+  }
+
+  const rlKey = agentId ? `agent:${agentId}` : `router:${routerName}`;
+  const rl = await getIpCoordinator(c.env, rlKey).checkRateLimit(
     "ssh_agent_session",
     60,
     60_000,
@@ -2508,11 +2760,12 @@ app.post("/api/ssh/agent/session", async (c) => {
     created = await coord.createSshSession({
       code: normCode,
       pollTokenHash,
-      routerName,
+      routerName: effectiveRouterName,
       targetUser,
       clientIp,
       clientVersion,
       publicKey,
+      agentId,
       ttlMs,
     });
     if (created) break;
@@ -2568,6 +2821,272 @@ app.post("/api/ssh/agent/wait", async (c) => {
   }
   return c.json({ status: result.status }, 200, { "Cache-Control": "no-store" });
 });
+
+async function renderSshLinkRoute(c: AppContext, rawCode: string): Promise<Response> {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  const user = ssoSession ? await findUserById(c.env.DB, ssoSession.user_id) : null;
+  const amr = ssoSession ? parseJsonStringArray(ssoSession.amr_json) : [];
+  const freshMfa = Boolean(
+    ssoSession &&
+      isTrustedSsoSession(ssoSession) &&
+      user &&
+      user.status === "active" &&
+      isFreshMfaSession(ssoSession.auth_time, amr),
+  );
+  if (!freshMfa || !user) {
+    const targetPath = rawCode ? `/ssh/link/${encodeURIComponent(rawCode)}` : "/ssh/link";
+    return c.redirect(`/login?return_to=${encodeURIComponent(targetPath)}`, 302);
+  }
+
+  const csrfToken = ensureCsrfCookie(c);
+  const groupRows = await getUserGroupsWithDetails(c.env.DB, user.id);
+  const groups = groupRows.map((g) => g.name);
+  const groupOptions = toGroupSummaries(groupRows);
+
+  if (!rawCode) {
+    return htmlResponse(
+      c,
+      200,
+      renderSshLinkPage({
+        userEmail: user.email,
+        displayName: user.display_name,
+        groups,
+        groupOptions,
+        csrfToken,
+      }),
+    );
+  }
+
+  const ip = getClientIp(c);
+  const [ipRl, userRl] = await Promise.all([
+    getIpCoordinator(c.env, ip).checkRateLimit("ssh_link_lookup", 10, 600_000),
+    getUserCoordinator(c.env, user.id).checkRateLimit("ssh_link_lookup", 10, 600_000),
+  ]);
+  if (!ipRl.allowed || !userRl.allowed) {
+    return htmlResponse(
+      c,
+      429,
+      renderSshLinkPage({
+        userEmail: user.email,
+        displayName: user.display_name,
+        groups,
+        groupOptions,
+        csrfToken,
+        userCode: formatDeviceUserCode(rawCode),
+        error: "Too many SSH agent link lookups. Please wait 10 minutes before trying again.",
+      }),
+    );
+  }
+
+  const normCode = normalizeUserCode(rawCode);
+  const sess = await getSshLinkCoordinator(c.env, normCode).getSshLinkSession(normCode);
+  if (!sess || sess.status !== "pending") {
+    return htmlResponse(
+      c,
+      400,
+      renderSshLinkPage({
+        userEmail: user.email,
+        displayName: user.display_name,
+        groups,
+        groupOptions,
+        csrfToken,
+        userCode: formatDeviceUserCode(rawCode),
+        error: "SSH agent link code is invalid, expired, or has already been used.",
+      }),
+    );
+  }
+
+  return htmlResponse(
+    c,
+    200,
+    renderSshLinkPage({
+      userEmail: user.email,
+      displayName: user.display_name,
+      groups,
+      groupOptions,
+      csrfToken,
+      userCode: formatDeviceUserCode(sess.code),
+      routerName: sess.routerName,
+      allowedUsersCsv: sess.allowedUsersCsv,
+      agentIp: sess.agentIp,
+      browserIp: ip,
+      expiresAt: sess.expiresAt,
+    }),
+  );
+}
+
+app.get("/ssh/link", (c) => renderSshLinkRoute(c, c.req.query("code")?.trim() ?? ""));
+app.get("/ssh/link/:code", (c) => renderSshLinkRoute(c, c.req.param("code").trim()));
+
+async function handleSshLinkWebDecision(c: AppContext, decision: "approved" | "denied") {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  const user = ssoSession ? await findUserById(c.env.DB, ssoSession.user_id) : null;
+  const amr = ssoSession ? parseJsonStringArray(ssoSession.amr_json) : [];
+  if (!ssoSession || !user || user.status !== "active") {
+    return c.json(
+      { error: "Authentication required.", reauthUrl: "/login?return_to=%2Fssh%2Flink" },
+      401,
+    );
+  }
+  if (!isTrustedSsoSession(ssoSession)) {
+    return c.json(
+      {
+        error: "SSH agent linking is disabled on temporary untrusted-device sessions.",
+        reauthUrl: "/login?return_to=%2Fssh%2Flink",
+      },
+      403,
+    );
+  }
+  if (!isFreshMfaSession(ssoSession.auth_time, amr)) {
+    return c.json(
+      {
+        error: "Fresh MFA authentication (within 1 hour) is required.",
+        reauthUrl: "/login?return_to=%2Fssh%2Flink",
+      },
+      403,
+    );
+  }
+
+  const body = await readJsonBody<{
+    code?: string;
+    name?: string;
+    allowedUsers?: string[] | string;
+    allowedGroupId?: string | null;
+  }>(c);
+  const normCode = normalizeUserCode(body?.code?.trim() ?? "");
+  if (normCode.length < 6) {
+    return c.json({ error: "Enter a valid agent linking verification code." }, 400);
+  }
+
+  const ip = getClientIp(c);
+  const [ipRl, userRl] = await Promise.all([
+    getIpCoordinator(c.env, ip).checkRateLimit("ssh_link_decide", 10, 600_000),
+    getUserCoordinator(c.env, user.id).checkRateLimit("ssh_link_decide", 10, 600_000),
+  ]);
+  if (!ipRl.allowed || !userRl.allowed) {
+    return c.json(
+      { error: "Too many SSH agent linking attempts. Please wait 10 minutes." },
+      429,
+      { "Retry-After": String(Math.max(ipRl.retryAfterSeconds, userRl.retryAfterSeconds, 60)) },
+    );
+  }
+
+  const coord = getSshLinkCoordinator(c.env, normCode);
+  const sess = await coord.getSshLinkSession(normCode);
+  if (!sess || sess.status !== "pending") {
+    return c.json({ error: "SSH agent link code is invalid, expired, or already used." }, 404);
+  }
+
+  if (decision === "denied") {
+    const resolved = await coord.resolveSshLinkSession(normCode, "denied", null);
+    if (!resolved) {
+      return c.json({ error: "SSH agent link request has already been processed." }, 409);
+    }
+    await writeAuditLog(c.env.DB, {
+      eventType: "ssh.agent_link_denied",
+      userId: user.id,
+      actor: user.email,
+      ipAddress: ip,
+      metadata: { routerName: sess.routerName, agentIp: sess.agentIp },
+    });
+    return c.json({ ok: true, decision: "denied", code: formatDeviceUserCode(normCode) });
+  }
+
+  const displayName = (body?.name?.trim() || sess.routerName).slice(0, 64);
+  if (!displayName) {
+    return c.json({ error: "Agent display name is required." }, 400);
+  }
+
+  const defaultUsers = parseAllowedUsersCsv(sess.allowedUsersCsv);
+  const allowedParsed = normalizeAllowedUsersInput(
+    body?.allowedUsers,
+    defaultUsers.length > 0 ? defaultUsers : ["root", "ubuntu"],
+  );
+  if (!allowedParsed.ok) {
+    return c.json({ error: allowedParsed.error }, 400);
+  }
+
+  const rawGroupId =
+    typeof body?.allowedGroupId === "string" ? body.allowedGroupId.trim() : "";
+  let allowedGroupId: string | null = null;
+  let allowedGroupName: string | null = null;
+  if (rawGroupId) {
+    const memberGroup = await userBelongsToGroupId(c.env.DB, user.id, rawGroupId);
+    if (!memberGroup) {
+      return c.json(
+        { error: "You can only grant access to an identity group that you belong to." },
+        403,
+      );
+    }
+    allowedGroupId = memberGroup.id;
+    allowedGroupName = memberGroup.name;
+  }
+
+  const agentId = generateSshAgentId();
+  const agentToken = `bha_${randomToken(32)}`;
+  const tokenHash = await sha256Hex(agentToken);
+  const tokenPrefix = agentToken.slice(0, 10);
+
+  await createSshAgent(c.env.DB, {
+    id: agentId,
+    tokenHash,
+    tokenPrefix,
+    ownerUserId: user.id,
+    hostname: sess.routerName,
+    name: displayName,
+    allowedUsersCsv: allowedParsed.csv,
+    allowedGroupId,
+    createdByIp: ip,
+  });
+
+  const resultJson = JSON.stringify({
+    agentId,
+    token: agentToken,
+    name: displayName,
+    hostname: sess.routerName,
+    allowedUsers: allowedParsed.users,
+    ownerEmail: user.email,
+    allowedGroupId,
+    allowedGroupName,
+  });
+  const resolved = await coord.resolveSshLinkSession(normCode, "approved", resultJson);
+  if (!resolved) {
+    await deleteSshAgentHard(c.env.DB, agentId);
+    return c.json({ error: "SSH agent link request expired or was already processed." }, 409);
+  }
+
+  await writeAuditLog(c.env.DB, {
+    eventType: "ssh.agent_linked",
+    userId: user.id,
+    actor: user.email,
+    ipAddress: ip,
+    metadata: {
+      agentId,
+      hostname: sess.routerName,
+      name: displayName,
+      allowedUsers: allowedParsed.users,
+      allowedGroupId,
+      allowedGroupName,
+      agentIp: sess.agentIp,
+    },
+  });
+
+  return c.json({
+    ok: true,
+    decision: "approved",
+    agent: {
+      id: agentId,
+      name: displayName,
+      hostname: sess.routerName,
+      allowedUsers: allowedParsed.users,
+      allowedGroupId,
+      allowedGroupName,
+    },
+  });
+}
+
+app.post("/api/ssh/web/link/approve", (c) => handleSshLinkWebDecision(c, "approved"));
+app.post("/api/ssh/web/link/deny", (c) => handleSshLinkWebDecision(c, "denied"));
 
 async function renderSshApproveRoute(c: AppContext, rawCode: string): Promise<Response> {
   const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
@@ -2638,9 +3157,25 @@ async function renderSshApproveRoute(c: AppContext, rawCode: string): Promise<Re
     );
   }
 
+  let agentOwnerEmail: string | undefined;
+  let accessGrantLabel: string | undefined;
+  let canDecide = true;
+  let authError: string | undefined;
+  if (sess.agentId) {
+    const authz = await authorizeUserForLinkedAgent(c.env.DB, user.id, sess.agentId);
+    if (!authz.ok) {
+      canDecide = false;
+      authError = authz.error;
+      agentOwnerEmail = authz.agent?.owner_email;
+    } else {
+      agentOwnerEmail = authz.agent.owner_email;
+      accessGrantLabel = authz.accessGrantLabel;
+    }
+  }
+
   return htmlResponse(
     c,
-    200,
+    canDecide ? 200 : 403,
     renderSshApprovePage({
       userEmail: user.email,
       displayName: user.display_name,
@@ -2652,6 +3187,10 @@ async function renderSshApproveRoute(c: AppContext, rawCode: string): Promise<Re
       sshClientIp: sess.clientIp,
       browserIp: ip,
       expiresAt: sess.expiresAt,
+      agentOwnerEmail,
+      accessGrantLabel,
+      canDecide,
+      error: authError,
     }),
   );
 }
@@ -2713,6 +3252,15 @@ async function handleSshWebDecision(c: AppContext, decision: "approved" | "denie
     return c.json({ error: "SSH login code is invalid, expired, or already used." }, 404);
   }
 
+  let linkedAgent: SshAgentDetailRow | null = null;
+  if (sess.agentId) {
+    const agentAuthz = await authorizeUserForLinkedAgent(c.env.DB, user.id, sess.agentId);
+    if (!agentAuthz.ok) {
+      return c.json({ error: agentAuthz.error }, agentAuthz.status);
+    }
+    linkedAgent = agentAuthz.agent;
+  }
+
   if (decision === "denied") {
     const resolved = await coord.resolveSshSession(normCode, "denied", null);
     if (!resolved) {
@@ -2727,30 +3275,56 @@ async function handleSshWebDecision(c: AppContext, decision: "approved" | "denie
         routerName: sess.routerName,
         targetUser: sess.targetUser,
         sshClientIp: sess.clientIp,
+        ...(linkedAgent ? { agentId: linkedAgent.id } : {}),
       },
     });
     return c.json({ ok: true, decision: "denied", code: formatDeviceUserCode(normCode) });
   }
 
   const groups = await getUserGroups(c.env.DB, user.id);
-  const authz = resolveTargetUserPrincipals(groups, user.username, sess.targetUser);
-  if (!authz.ok) {
-    return c.json({ error: authz.error }, 403);
+  let signedRes: { status: number; body: Record<string, unknown> };
+  if (linkedAgent) {
+    const allowedUsers = parseAllowedUsersCsv(linkedAgent.allowed_users_csv);
+    if (!allowedUsers.includes(sess.targetUser)) {
+      return c.json(
+        { error: `Account "${sess.targetUser}" is not allowed on this SSH agent.` },
+        403,
+      );
+    }
+    const scopedPrincipal = buildLinkedAgentPrincipal(linkedAgent.id, sess.targetUser);
+    signedRes = await issueSignedSshCertificate(c, {
+      user,
+      groups,
+      amr,
+      authTime: ssoSession.auth_time,
+      issuedVia: "linked-agent",
+      publicKey: sess.publicKey,
+      agentScopedPrincipals: [scopedPrincipal],
+      agentId: linkedAgent.id,
+      ttlSeconds: SSH_AGENT_CERT_TTL_SECONDS,
+      enforceFreshMfaForAdmin: false,
+      routerName: IDENT_RE.test(linkedAgent.hostname) ? linkedAgent.hostname : sess.routerName,
+      sshClientIp: sess.clientIp,
+    });
+  } else {
+    const authz = resolveTargetUserPrincipals(groups, user.username, sess.targetUser);
+    if (!authz.ok) {
+      return c.json({ error: authz.error }, 403);
+    }
+    signedRes = await issueSignedSshCertificate(c, {
+      user,
+      groups,
+      amr,
+      authTime: ssoSession.auth_time,
+      issuedVia: "router-agent",
+      publicKey: sess.publicKey,
+      requestedPrincipals: authz.principals,
+      ttlSeconds: SSH_AGENT_CERT_TTL_SECONDS,
+      enforceFreshMfaForAdmin: true,
+      routerName: sess.routerName,
+      sshClientIp: sess.clientIp,
+    });
   }
-
-  const signedRes = await issueSignedSshCertificate(c, {
-    user,
-    groups,
-    amr,
-    authTime: ssoSession.auth_time,
-    issuedVia: "router-agent",
-    publicKey: sess.publicKey,
-    requestedPrincipals: authz.principals,
-    ttlSeconds: SSH_AGENT_CERT_TTL_SECONDS,
-    enforceFreshMfaForAdmin: true,
-    routerName: sess.routerName,
-    sshClientIp: sess.clientIp,
-  });
   if (signedRes.status !== 200) {
     return c.json(signedRes.body, signedRes.status as 400);
   }
@@ -2817,6 +3391,170 @@ app.post("/api/ssh/sign", async (c) => {
     enforceFreshMfaForAdmin: true,
   });
   return c.json(res.body, res.status as 200);
+});
+
+app.get("/api/account/ssh/agents", async (c) => {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  if (!ssoSession) {
+    return c.json({ error: "Active SSO session required." }, 401);
+  }
+  if (!isTrustedSsoSession(ssoSession)) {
+    return c.json(
+      { error: "SSH agent management is disabled on temporary untrusted-device sessions." },
+      403,
+    );
+  }
+  const user = await findUserById(c.env.DB, ssoSession.user_id);
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Account is inactive." }, 401);
+  }
+  const [groupRows, ownedRows, sharedRows] = await Promise.all([
+    getUserGroupsWithDetails(c.env.DB, user.id),
+    listUserOwnedSshAgents(c.env.DB, user.id),
+    listGroupSharedSshAgentsForUser(c.env.DB, user.id),
+  ]);
+  return c.json({
+    groups: toGroupSummaries(groupRows),
+    owned: ownedRows.map(toSshAgentSummary),
+    shared: sharedRows.map(toSshAgentSummary),
+  });
+});
+
+app.post("/api/account/ssh/agents/update", async (c) => {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  if (!ssoSession) {
+    return c.json({ error: "Active SSO session required." }, 401);
+  }
+  if (!isTrustedSsoSession(ssoSession)) {
+    return c.json(
+      { error: "SSH agent management is disabled on temporary untrusted-device sessions." },
+      403,
+    );
+  }
+  const user = await findUserById(c.env.DB, ssoSession.user_id);
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Account is inactive." }, 401);
+  }
+
+  const body = await readJsonBody<{
+    agentId?: string;
+    name?: string;
+    allowedUsers?: string[] | string;
+    allowedGroupId?: string | null;
+  }>(c);
+  const agentId = body?.agentId?.trim() ?? "";
+  if (!agentId) {
+    return c.json({ error: "agentId is required." }, 400);
+  }
+
+  const existing = await findSshAgentDetailById(c.env.DB, agentId);
+  if (!existing || existing.revoked_at || existing.owner_user_id !== user.id) {
+    return c.json({ error: "SSH agent not found." }, 404);
+  }
+
+  const nextName = (body?.name !== undefined ? body.name.trim() : existing.name).slice(0, 64);
+  if (!nextName) {
+    return c.json({ error: "Agent display name must not be empty." }, 400);
+  }
+
+  const existingUsers = parseAllowedUsersCsv(existing.allowed_users_csv);
+  const allowedParsed = normalizeAllowedUsersInput(
+    body?.allowedUsers !== undefined ? body.allowedUsers : existingUsers,
+    existingUsers.length > 0 ? existingUsers : ["root", "ubuntu"],
+  );
+  if (!allowedParsed.ok) {
+    return c.json({ error: allowedParsed.error }, 400);
+  }
+
+  let nextGroupId = existing.allowed_group_id;
+  let nextGroupName = existing.allowed_group_name;
+  if (body?.allowedGroupId !== undefined) {
+    const rawGroupId =
+      typeof body.allowedGroupId === "string" ? body.allowedGroupId.trim() : "";
+    if (!rawGroupId) {
+      nextGroupId = null;
+      nextGroupName = null;
+    } else {
+      const memberGroup = await userBelongsToGroupId(c.env.DB, user.id, rawGroupId);
+      if (!memberGroup) {
+        return c.json(
+          { error: "You can only grant access to an identity group that you belong to." },
+          403,
+        );
+      }
+      nextGroupId = memberGroup.id;
+      nextGroupName = memberGroup.name;
+    }
+  }
+
+  const updated = await updateUserSshAgent(c.env.DB, {
+    id: agentId,
+    ownerUserId: user.id,
+    name: nextName,
+    allowedUsersCsv: allowedParsed.csv,
+    allowedGroupId: nextGroupId,
+  });
+  if (!updated) {
+    return c.json({ error: "SSH agent not found or already revoked." }, 404);
+  }
+
+  await writeAuditLog(c.env.DB, {
+    eventType: "ssh.agent_updated",
+    userId: user.id,
+    actor: user.email,
+    ipAddress: getClientIp(c),
+    metadata: {
+      agentId,
+      name: nextName,
+      allowedUsers: allowedParsed.users,
+      allowedGroupId: nextGroupId,
+      allowedGroupName: nextGroupName,
+    },
+  });
+
+  const refreshed = await findSshAgentDetailById(c.env.DB, agentId);
+  return c.json({
+    ok: true,
+    agent: refreshed ? toSshAgentSummary(refreshed) : null,
+  });
+});
+
+app.post("/api/account/ssh/agents/revoke", async (c) => {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  if (!ssoSession) {
+    return c.json({ error: "Active SSO session required." }, 401);
+  }
+  if (!isTrustedSsoSession(ssoSession)) {
+    return c.json(
+      { error: "SSH agent management is disabled on temporary untrusted-device sessions." },
+      403,
+    );
+  }
+  const user = await findUserById(c.env.DB, ssoSession.user_id);
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Account is inactive." }, 401);
+  }
+
+  const body = await readJsonBody<{ agentId?: string }>(c);
+  const agentId = body?.agentId?.trim() ?? "";
+  if (!agentId) {
+    return c.json({ error: "agentId is required." }, 400);
+  }
+
+  const ok = await revokeUserSshAgent(c.env.DB, { id: agentId, ownerUserId: user.id });
+  if (!ok) {
+    return c.json({ error: "SSH agent not found or already revoked." }, 404);
+  }
+
+  await writeAuditLog(c.env.DB, {
+    eventType: "ssh.agent_revoked",
+    userId: user.id,
+    actor: user.email,
+    ipAddress: getClientIp(c),
+    metadata: { agentId },
+  });
+
+  return c.json({ ok: true, agentId });
 });
 
 app.post("/api/account/ssh/sign", async (c) => {

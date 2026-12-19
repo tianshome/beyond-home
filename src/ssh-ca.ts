@@ -11,7 +11,10 @@ export const SSH_AGENT_SESSION_TTL_SECONDS = 300;
 export const SSH_CA_COMMENT = "j7n-ssh-user-ca@auth.example.org";
 export const SSH_FRESH_MFA_SECONDS = 3600;
 
-const PRINCIPAL_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+export const AGENT_PRINCIPAL_PREFIX = "bh-agent.";
+const PRINCIPAL_RE = /^[a-zA-Z0-9._-]{1,96}$/;
+const AGENT_ID_RE = /^[a-z2-9]{8,32}$/;
+const AGENT_OS_USER_RE = /^[a-zA-Z0-9._-]{1,32}$/;
 const MFA_AMR_SET = new Set(["hwk", "otp", "passkey", "u2f", "totp"]);
 
 function concatBytes(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
@@ -170,7 +173,10 @@ export function getAllowedPrincipalsForGroups(groups: string[], username: string
   const allowed = new Set<string>();
   const isAdmin = groups.includes("admins");
   const isAccess = groups.includes("j7n-access");
-  const safeUsername = PRINCIPAL_RE.test(username) ? username : null;
+  const safeUsername =
+    PRINCIPAL_RE.test(username) && !username.startsWith(AGENT_PRINCIPAL_PREFIX)
+      ? username
+      : null;
 
   if (isAdmin) {
     allowed.add("j7n-ssh-root");
@@ -204,6 +210,12 @@ export function resolveAuthorizedPrincipals(
   }
 
   for (const principal of requestedList) {
+    if (principal.startsWith(AGENT_PRINCIPAL_PREFIX)) {
+      return {
+        ok: false,
+        error: "Reserved agent-scoped principal cannot be requested directly.",
+      };
+    }
     if (!PRINCIPAL_RE.test(principal)) {
       return { ok: false, error: `Invalid principal name: ${principal}` };
     }
@@ -351,12 +363,45 @@ export function buildCertKeyId(opts: {
   issuedVia: string;
   serial: number;
   routerName?: string;
+  agentId?: string;
 }): string {
   const amrTag = opts.amr.length > 0 ? opts.amr.join("+") : "none";
-  if (opts.routerName && PRINCIPAL_RE.test(opts.routerName)) {
-    return `email=${opts.email},amr=${amrTag},via=${opts.issuedVia},host=${opts.routerName},serial=${opts.serial}`;
+  const parts = [`email=${opts.email}`, `amr=${amrTag}`, `via=${opts.issuedVia}`];
+  if (opts.agentId && AGENT_ID_RE.test(opts.agentId)) {
+    parts.push(`agent=${opts.agentId}`);
   }
-  return `email=${opts.email},amr=${amrTag},via=${opts.issuedVia},serial=${opts.serial}`;
+  if (opts.routerName && PRINCIPAL_RE.test(opts.routerName)) {
+    parts.push(`host=${opts.routerName}`);
+  }
+  parts.push(`serial=${opts.serial}`);
+  return parts.join(",");
+}
+
+export function generateSshAgentId(): string {
+  const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
+  const maxUnbiased = 256 - (256 % alphabet.length);
+  const chars: string[] = [];
+  while (chars.length < 16) {
+    const buf = new Uint8Array(32);
+    crypto.getRandomValues(buf);
+    for (let i = 0; i < buf.length && chars.length < 16; i++) {
+      const b = buf[i] ?? 255;
+      if (b < maxUnbiased) {
+        chars.push(alphabet[b % alphabet.length] ?? "a");
+      }
+    }
+  }
+  return chars.join("");
+}
+
+export function buildLinkedAgentPrincipal(agentId: string, targetUser: string): string {
+  if (!AGENT_ID_RE.test(agentId)) {
+    throw new Error(`Invalid SSH agent ID: ${agentId}`);
+  }
+  if (!AGENT_OS_USER_RE.test(targetUser)) {
+    throw new Error(`Invalid target OS username: ${targetUser}`);
+  }
+  return `${AGENT_PRINCIPAL_PREFIX}${agentId}.${targetUser}`;
 }
 
 export function generateDeviceUserCode(): string {

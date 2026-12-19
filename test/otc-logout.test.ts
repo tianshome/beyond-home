@@ -146,6 +146,18 @@ class MemoryCoordinatorNamespace implements AuthCoordinatorNamespace {
         async waitSshSession() {
           return { status: "not_found" };
         },
+        async createSshLinkSession() {
+          return true;
+        },
+        async getSshLinkSession() {
+          return null;
+        },
+        async resolveSshLinkSession() {
+          return false;
+        },
+        async waitSshLinkSession() {
+          return { status: "not_found" };
+        },
       };
       this.shards.set(name, stub);
     }
@@ -177,7 +189,8 @@ async function createOtcTestHarness() {
   const s1 = readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8");
   const s2 = readFileSync(new URL("../migrations/0002_ssh_ca.sql", import.meta.url), "utf8");
   const s3 = readFileSync(new URL("../migrations/0003_one_time_codes.sql", import.meta.url), "utf8");
-  const db = new SqliteD1Mock(`${s1}\n${s2}\n${s3}`);
+  const s4 = readFileSync(new URL("../migrations/0004_ssh_agents.sql", import.meta.url), "utf8");
+  const db = new SqliteD1Mock(`${s1}\n${s2}\n${s3}\n${s4}`);
   const coord = new MemoryCoordinatorNamespace();
 
   const oidcKp = await crypto.subtle.generateKey(

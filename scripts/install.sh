@@ -26,6 +26,7 @@ VERIFY=1
 SKIP_CHECKSUM=0
 BUILD_FROM_SOURCE=0
 NO_SSH_CA="${SSH_AGENT_NO_SSH_CA:-0}"
+FORCE_LINK="${SSH_AGENT_FORCE_LINK:-0}"
 
 ARG_TOKEN=""
 TOKEN_FILE="${SSH_AGENT_TOKEN_FILE:-}"
@@ -85,6 +86,7 @@ Modes:
 Options:
   --token <token>          SSH agent bearer token (env: SSH_AGENT_TOKEN)
   --token-file <path>      Read SSH_AGENT_TOKEN from file (env: SSH_AGENT_TOKEN_FILE)
+  --link, --relink         Force interactive browser agent linking (default if no token exists)
   --idp-url <url>          IdP base URL (default: https://auth.example.org; env: SSH_AGENT_IDP_URL)
   --listen <addr>          Gateway TCP listen address (default: :2222; env: SSH_AGENT_LISTEN)
   --upstream <addr>        Local OpenSSH sshd address (default: 127.0.0.1:22; env: SSH_AGENT_UPSTREAM)
@@ -140,6 +142,10 @@ while [ "$#" -gt 0 ]; do
       require_arg "$@"
       TOKEN_FILE="$2"
       shift 2
+      ;;
+    --link|--relink)
+      FORCE_LINK=1
+      shift
       ;;
     --idp-url)
       require_arg "$@"
@@ -404,11 +410,32 @@ do_uninstall() {
     log "Removed ${BIN_PATH}"
   fi
 
+  local saved_agent_id=""
+  if $SUDO test -f "$ENV_FILE"; then
+    local id_line
+    id_line="$($SUDO grep -E '^[[:space:]]*SSH_AGENT_ID=' "$ENV_FILE" | tail -n 1 || true)"
+    if [ -n "$id_line" ]; then
+      saved_agent_id="$(trim_value "${id_line#*=}")"
+    fi
+  fi
+
   if [ "$KEEP_CONFIG" -eq 1 ]; then
     log "Preserved ${ENV_DIR} (--keep-config)"
   elif $SUDO test -d "$ENV_DIR"; then
     $SUDO rm -rf "$ENV_DIR"
     log "Removed ${ENV_DIR}"
+  fi
+
+  if [ "$PURGE" -eq 0 ] && [ -n "$saved_agent_id" ] && $SUDO test -d "$SSH_CA_PRINCIPALS_DIR"; then
+    local pfile
+    while IFS= read -r pfile; do
+      [ -n "$pfile" ] || continue
+      if $SUDO grep -Eq "^bh-agent\.${saved_agent_id}\." "$pfile" 2>/dev/null; then
+        $SUDO grep -Ev "^bh-agent\.${saved_agent_id}\." "$pfile" > "$TMP_DIR/pfile.clean" || true
+        $SUDO install -m 0644 -o root -g root "$TMP_DIR/pfile.clean" "$pfile"
+        log "Removed bh-agent.${saved_agent_id}.* principals from ${pfile}"
+      fi
+    done < <($SUDO find "$SSH_CA_PRINCIPALS_DIR" -maxdepth 1 -type f 2>/dev/null || true)
   fi
 
   if [ "$PURGE" -eq 1 ]; then
@@ -523,8 +550,19 @@ fi
 ROUTER_NAME="$(trim_value "$ROUTER_NAME")"
 [ -n "$ROUTER_NAME" ] || die "Could not determine hostname; pass --router-name."
 
-# Resolve SSH_AGENT_TOKEN without exposing it in argv/ps output
-resolve_token() {
+# Resolve existing SSH_AGENT_ID / SSH_AGENT_TOKEN without exposing secrets in argv/ps output
+read_env_var() {
+  local key="$1"
+  if $SUDO test -f "$ENV_FILE"; then
+    local line
+    line="$($SUDO grep -E "^[[:space:]]*${key}=" "$ENV_FILE" | tail -n 1 || true)"
+    if [ -n "$line" ]; then
+      trim_value "${line#*=}"
+    fi
+  fi
+}
+
+resolve_existing_or_explicit_token() {
   local tok=""
   if [ -n "$ARG_TOKEN" ]; then
     tok="$ARG_TOKEN"
@@ -534,25 +572,9 @@ resolve_token() {
     $SUDO test -f "$TOKEN_FILE" || die "--token-file not found: ${TOKEN_FILE}"
     tok="$($SUDO cat "$TOKEN_FILE")"
   elif $SUDO test -f "$ENV_FILE"; then
-    local line
-    line="$($SUDO grep -E '^[[:space:]]*SSH_AGENT_TOKEN=' "$ENV_FILE" | tail -n 1 || true)"
-    if [ -n "$line" ]; then
-      tok="${line#*=}"
-    fi
+    tok="$(read_env_var "SSH_AGENT_TOKEN")"
   fi
-
-  tok="$(trim_value "$tok")"
-  if [ -z "$tok" ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
-    printf 'Enter SSH_AGENT_TOKEN: ' > /dev/tty
-    IFS= read -rs tok < /dev/tty || true
-    printf '\n' > /dev/tty
-    tok="$(trim_value "$tok")"
-  fi
-
-  if [ -z "$tok" ]; then
-    die "SSH_AGENT_TOKEN is required. Pass --token <TOKEN>, set SSH_AGENT_TOKEN=<TOKEN>, or pass --token-file <PATH>."
-  fi
-  printf '%s' "$tok"
+  trim_value "$tok"
 }
 
 setup_ssh_ca() {
@@ -616,21 +638,33 @@ setup_ssh_ca() {
       $SUDO install -m 0644 -o root -g root /dev/null "$pfile"
     fi
 
-    local req_principals=()
-    if [ "$u" = "root" ]; then
-      req_principals=("j7n-ssh-root")
-    elif [ "$u" = "ubuntu" ]; then
-      req_principals=("ubuntu" "j7n-ssh-admins")
-    else
-      req_principals=("$u" "j7n-ssh-admins")
-    fi
-
-    local p
-    for p in "${req_principals[@]}"; do
-      if ! $SUDO grep -Fqx "$p" "$pfile" 2>/dev/null; then
-        printf '%s\n' "$p" | $SUDO tee -a "$pfile" >/dev/null
+    if [ -n "$AGENT_ID" ]; then
+      # Strip stale bh-agent.* entries while preserving all unrelated principal lines
+      if $SUDO grep -Eq '^bh-agent\.[a-z0-9]+\.' "$pfile" 2>/dev/null; then
+        $SUDO grep -Ev '^bh-agent\.[a-z0-9]+\.' "$pfile" > "$TMP_DIR/pfile.clean" || true
+        $SUDO install -m 0644 -o root -g root "$TMP_DIR/pfile.clean" "$pfile"
       fi
-    done
+      local scoped_principal="bh-agent.${AGENT_ID}.${u}"
+      if ! $SUDO grep -Fqx "$scoped_principal" "$pfile" 2>/dev/null; then
+        printf '%s\n' "$scoped_principal" | $SUDO tee -a "$pfile" >/dev/null
+      fi
+    else
+      local req_principals=()
+      if [ "$u" = "root" ]; then
+        req_principals=("j7n-ssh-root")
+      elif [ "$u" = "ubuntu" ]; then
+        req_principals=("ubuntu" "j7n-ssh-admins")
+      else
+        req_principals=("$u" "j7n-ssh-admins")
+      fi
+
+      local p
+      for p in "${req_principals[@]}"; do
+        if ! $SUDO grep -Fqx "$p" "$pfile" 2>/dev/null; then
+          printf '%s\n' "$p" | $SUDO tee -a "$pfile" >/dev/null
+        fi
+      done
+    fi
     $SUDO chown root:root "$pfile"
     $SUDO chmod 0644 "$pfile"
   done
@@ -755,9 +789,14 @@ acquire_binary() {
 
 write_agent_env() {
   local token="$1"
+  local agent_id="${2:-}"
   $SUDO install -d -m 0700 -o root -g root "$ENV_DIR"
   $SUDO install -m 0600 -o root -g root /dev/null "${ENV_FILE}.tmp.$$"
-  printf 'SSH_AGENT_IDP_URL=%s\nSSH_AGENT_TOKEN=%s\n' "$IDP_URL" "$token" | $SUDO tee "${ENV_FILE}.tmp.$$" >/dev/null
+  if [ -n "$agent_id" ]; then
+    printf 'SSH_AGENT_ID=%s\nSSH_AGENT_IDP_URL=%s\nSSH_AGENT_TOKEN=%s\n' "$agent_id" "$IDP_URL" "$token" | $SUDO tee "${ENV_FILE}.tmp.$$" >/dev/null
+  else
+    printf 'SSH_AGENT_IDP_URL=%s\nSSH_AGENT_TOKEN=%s\n' "$IDP_URL" "$token" | $SUDO tee "${ENV_FILE}.tmp.$$" >/dev/null
+  fi
   $SUDO chmod 0600 "${ENV_FILE}.tmp.$$"
   $SUDO chown root:root "${ENV_FILE}.tmp.$$"
   $SUDO mv -f "${ENV_FILE}.tmp.$$" "$ENV_FILE"
@@ -852,16 +891,35 @@ verify_service() {
 record_authorized_keys_pre
 RESOLVED_ARCH="$(detect_arch)"
 IDP_URL="$(resolve_idp_url)"
-RESOLVED_TOKEN="$(resolve_token)"
+acquire_binary "$RESOLVED_ARCH"
+
+AGENT_ID=""
+RESOLVED_TOKEN=""
+if [ "$FORCE_LINK" -eq 0 ]; then
+  RESOLVED_TOKEN="$(resolve_existing_or_explicit_token)"
+fi
+
+if [ "$FORCE_LINK" -eq 0 ] && [ -n "$RESOLVED_TOKEN" ]; then
+  if [ "$HAS_NON_INTERACTIVE_TOKEN" -eq 0 ]; then
+    AGENT_ID="$(read_env_var "SSH_AGENT_ID")"
+  fi
+  write_agent_env "$RESOLVED_TOKEN" "$AGENT_ID"
+else
+  log "Starting interactive browser linking against ${IDP_URL}..."
+  $SUDO "$TMP_DIR/beyond-home-ssh-agent" -link \
+    -idp-url "$IDP_URL" \
+    -router-name "$ROUTER_NAME" \
+    -allowed-users "$ALLOWED_USERS" \
+    -write-env "$ENV_FILE"
+  AGENT_ID="$(read_env_var "SSH_AGENT_ID")"
+  [ -n "$AGENT_ID" ] || die "Interactive linking did not record SSH_AGENT_ID in ${ENV_FILE}."
+fi
 
 if [ "$NO_SSH_CA" -eq 0 ]; then
   setup_ssh_ca
 else
   log "Skipping OpenSSH sshd User CA configuration (--no-ssh-ca)."
 fi
-
-acquire_binary "$RESOLVED_ARCH"
-write_agent_env "$RESOLVED_TOKEN"
 
 $SUDO install -d -m 0755 -o root -g root "$(dirname "$BIN_PATH")"
 $SUDO install -m 0755 -o root -g root "$TMP_DIR/beyond-home-ssh-agent" "${BIN_PATH}.tmp.$$"

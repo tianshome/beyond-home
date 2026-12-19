@@ -3,6 +3,8 @@ import { constantTimeEqual } from "./crypto.ts";
 import type {
   Env,
   RateLimitResult,
+  SshAgentLinkCreateInput,
+  SshAgentLinkPublicInfo,
   SshLoginSessionCreateInput,
   SshLoginSessionPublicInfo,
   SshLoginSessionWaitResult,
@@ -30,6 +32,19 @@ type SshSessionRow = {
   client_ip: string;
   client_version: string;
   public_key: string;
+  agent_id: string | null;
+  status: "pending" | "approved" | "denied" | "consumed";
+  result_json: string | null;
+  created_at: number;
+  expires_at: number;
+};
+
+type SshLinkSessionRow = {
+  code: string;
+  poll_token_hash: string;
+  router_name: string;
+  allowed_users_csv: string;
+  agent_ip: string;
   status: "pending" | "approved" | "denied" | "consumed";
   result_json: string | null;
   created_at: number;
@@ -39,6 +54,7 @@ type SshSessionRow = {
 export class AuthCoordinator extends DurableObject<Env> {
   private readonly initialized: boolean;
   private readonly sshWaiters = new Map<string, Set<() => void>>();
+  private readonly sshLinkWaiters = new Map<string, Set<() => void>>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -75,13 +91,30 @@ export class AuthCoordinator extends DurableObject<Env> {
         client_ip TEXT NOT NULL,
         client_version TEXT NOT NULL,
         public_key TEXT NOT NULL,
+        agent_id TEXT,
         status TEXT NOT NULL,
         result_json TEXT,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_ssh_sessions_expires ON ssh_sessions(expires_at);
+      CREATE TABLE IF NOT EXISTS ssh_link_sessions (
+        code TEXT PRIMARY KEY,
+        poll_token_hash TEXT NOT NULL,
+        router_name TEXT NOT NULL,
+        allowed_users_csv TEXT NOT NULL,
+        agent_ip TEXT NOT NULL,
+        status TEXT NOT NULL,
+        result_json TEXT,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ssh_link_sessions_expires ON ssh_link_sessions(expires_at);
     `);
+    const cols = sql.exec<{ name: string }>("PRAGMA table_info(ssh_sessions)").toArray();
+    if (!cols.some((col) => col.name === "agent_id")) {
+      sql.exec("ALTER TABLE ssh_sessions ADD COLUMN agent_id TEXT");
+    }
     return true;
   }
 
@@ -91,15 +124,24 @@ export class AuthCoordinator extends DurableObject<Env> {
     sql.exec("DELETE FROM rate_limits WHERE reset_at <= ?", nowMs);
     sql.exec("DELETE FROM kv_items WHERE expires_at <= ?", nowMs);
     sql.exec("DELETE FROM ssh_sessions WHERE expires_at <= ?", nowMs);
+    sql.exec("DELETE FROM ssh_link_sessions WHERE expires_at <= ?", nowMs);
   }
 
-  private notifySshWaiters(code: string): void {
-    const waiters = this.sshWaiters.get(code);
+  private notifyWaiters(map: Map<string, Set<() => void>>, code: string): void {
+    const waiters = map.get(code);
     if (!waiters) return;
-    this.sshWaiters.delete(code);
+    map.delete(code);
     for (const wake of waiters) {
       wake();
     }
+  }
+
+  private notifySshWaiters(code: string): void {
+    this.notifyWaiters(this.sshWaiters, code);
+  }
+
+  private notifySshLinkWaiters(code: string): void {
+    this.notifyWaiters(this.sshLinkWaiters, code);
   }
 
   async checkRateLimit(
@@ -235,8 +277,8 @@ export class AuthCoordinator extends DurableObject<Env> {
     sql.exec(
       `INSERT OR REPLACE INTO ssh_sessions (
         code, poll_token_hash, router_name, target_user, client_ip, client_version,
-        public_key, status, result_json, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
+        public_key, agent_id, status, result_json, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
       input.code,
       input.pollTokenHash,
       input.routerName,
@@ -244,6 +286,7 @@ export class AuthCoordinator extends DurableObject<Env> {
       input.clientIp,
       input.clientVersion,
       input.publicKey,
+      input.agentId ?? null,
       now,
       now + input.ttlMs,
     );
@@ -264,6 +307,7 @@ export class AuthCoordinator extends DurableObject<Env> {
       clientIp: row.client_ip,
       clientVersion: row.client_version,
       publicKey: row.public_key,
+      agentId: row.agent_id ?? null,
       status: row.expires_at <= now ? "expired" : row.status,
       createdAt: row.created_at,
       expiresAt: row.expires_at,
@@ -366,5 +410,153 @@ export class AuthCoordinator extends DurableObject<Env> {
     }
 
     return this.inspectSshWaitRow(readRow(), Date.now());
+  }
+
+  async createSshLinkSession(input: SshAgentLinkCreateInput): Promise<boolean> {
+    const now = Date.now();
+    this.pruneExpired(now);
+    const sql = this.ctx.storage.sql;
+    const existing = sql
+      .exec<Pick<SshLinkSessionRow, "code" | "expires_at">>(
+        "SELECT code, expires_at FROM ssh_link_sessions WHERE code = ?",
+        input.code,
+      )
+      .toArray()[0];
+    if (existing && existing.expires_at > now) {
+      return false;
+    }
+    sql.exec(
+      `INSERT OR REPLACE INTO ssh_link_sessions (
+        code, poll_token_hash, router_name, allowed_users_csv, agent_ip,
+        status, result_json, created_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?, ?)`,
+      input.code,
+      input.pollTokenHash,
+      input.routerName,
+      input.allowedUsersCsv,
+      input.agentIp,
+      now,
+      now + input.ttlMs,
+    );
+    return true;
+  }
+
+  async getSshLinkSession(code: string): Promise<SshAgentLinkPublicInfo | null> {
+    void this.initialized;
+    const row = this.ctx.storage.sql
+      .exec<SshLinkSessionRow>("SELECT * FROM ssh_link_sessions WHERE code = ?", code)
+      .toArray()[0];
+    if (!row) return null;
+    const now = Date.now();
+    return {
+      code: row.code,
+      routerName: row.router_name,
+      allowedUsersCsv: row.allowed_users_csv,
+      agentIp: row.agent_ip,
+      status: row.expires_at <= now ? "expired" : row.status,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+    };
+  }
+
+  async resolveSshLinkSession(
+    code: string,
+    decision: "approved" | "denied",
+    resultJson: string | null,
+  ): Promise<boolean> {
+    void this.initialized;
+    const now = Date.now();
+    const sql = this.ctx.storage.sql;
+    const row = sql
+      .exec<Pick<SshLinkSessionRow, "status" | "expires_at">>(
+        "SELECT status, expires_at FROM ssh_link_sessions WHERE code = ?",
+        code,
+      )
+      .toArray()[0];
+    if (!row || row.expires_at <= now || row.status !== "pending") {
+      return false;
+    }
+    sql.exec(
+      "UPDATE ssh_link_sessions SET status = ?, result_json = ? WHERE code = ? AND status = 'pending'",
+      decision,
+      decision === "approved" ? resultJson : null,
+      code,
+    );
+    this.notifySshLinkWaiters(code);
+    return true;
+  }
+
+  private inspectSshLinkWaitRow(
+    row: SshLinkSessionRow | undefined,
+    nowMs: number,
+  ): SshLoginSessionWaitResult {
+    if (!row) return { status: "not_found" };
+    if (row.expires_at <= nowMs) return { status: "expired" };
+    if (row.status === "denied") return { status: "denied" };
+    if (row.status === "consumed") return { status: "not_found" };
+    if (row.status === "approved") {
+      this.ctx.storage.sql.exec(
+        "UPDATE ssh_link_sessions SET status = 'consumed', result_json = NULL WHERE code = ? AND status = 'approved'",
+        row.code,
+      );
+      return { status: "approved", resultJson: row.result_json };
+    }
+    return { status: "pending" };
+  }
+
+  async waitSshLinkSession(
+    code: string,
+    pollTokenHash: string,
+    waitMs: number,
+  ): Promise<SshLoginSessionWaitResult> {
+    void this.initialized;
+    const sql = this.ctx.storage.sql;
+    const readRow = (): SshLinkSessionRow | undefined =>
+      sql.exec<SshLinkSessionRow>("SELECT * FROM ssh_link_sessions WHERE code = ?", code).toArray()[0];
+
+    const initial = readRow();
+    if (!initial) {
+      return { status: "not_found" };
+    }
+    if (!(await constantTimeEqual(initial.poll_token_hash, pollTokenHash))) {
+      return { status: "unauthorized" };
+    }
+    const now = Date.now();
+    const initialState = this.inspectSshLinkWaitRow(initial, now);
+    if (initialState.status !== "pending") {
+      return initialState;
+    }
+
+    const clampedWaitMs = Math.min(
+      Math.max(Math.floor(Number.isFinite(waitMs) ? waitMs : 0), 0),
+      20_000,
+      Math.max(0, initial.expires_at - now),
+    );
+    if (clampedWaitMs > 0) {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) clearTimeout(timer);
+          const set = this.sshLinkWaiters.get(code);
+          if (set) {
+            set.delete(finish);
+            if (set.size === 0) this.sshLinkWaiters.delete(code);
+          }
+          resolve();
+        };
+        let set = this.sshLinkWaiters.get(code);
+        if (!set) {
+          set = new Set();
+          this.sshLinkWaiters.set(code, set);
+        }
+        set.add(finish);
+        timer = setTimeout(finish, clampedWaitMs);
+      });
+    }
+
+    return this.inspectSshLinkWaitRow(readRow(), Date.now());
   }
 }

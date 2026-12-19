@@ -12,15 +12,32 @@ Zero-trust BeyondCorp-inspired SSO Identity Provider for Cloudflare Access rever
 
 Pre-built static Linux binaries (`amd64`, `arm64`, `armv7`, `riscv64`) and `SHA256SUMS` are published via GitHub Releases by [`.github/workflows/release-ssh-agent.yml`](.github/workflows/release-ssh-agent.yml).
 
-### Install (interactive token prompt or upgrade in place)
+### Install & link interactively (recommended — zero shared tokens)
+
+Run the installer without a token; it downloads `beyond-home-ssh-agent`, prints an ANSI QR code and browser link (`https://<idp>/ssh/link/XXXX-XXXX`), lets you choose **Only me** or any identity group you belong to, and writes a unique per-agent token to `/etc/beyond-home-ssh-agent/agent.env` (`0600`) along with isolated `bh-agent.<agentId>.<user>` OpenSSH principal entries:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | \
+  sudo bash -s -- --idp-url https://auth.example.org
+```
+
+Or run directly with the default IdP prompt:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | sudo bash
 ```
 
-Re-running on a host that already has `/etc/beyond-home-ssh-agent/agent.env` upgrades the binary in place while reusing the saved IdP URL and token without re-prompting.
+Re-running on a host that already has `/etc/beyond-home-ssh-agent/agent.env` upgrades the binary in place while reusing the saved agent ID, IdP URL, and token without re-prompting. Pass `--relink` (or `--link`) to re-register the host in the browser.
 
-### Install (non-interactive)
+You can also link manually via the binary subcommand:
+
+```bash
+sudo beyond-home-ssh-agent link -idp-url https://auth.example.org -allowed-users root,ubuntu -write-env /etc/beyond-home-ssh-agent/agent.env
+```
+
+Manage linked agents, rename hosts, update allowed OS accounts, change the granted identity group (`Only me` or one of your groups), view agents shared with your groups, or unlink/revoke tokens anytime at **`/account`**.
+
+### Install (non-interactive with pre-shared token)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | \
@@ -48,10 +65,11 @@ curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/
     --upstream 127.0.0.1:22 \
     --router-name my-host \
     --allowed-users root,ubuntu \
-    --version v0.2.0
+    --version v0.3.0
 ```
 
 Useful flags:
+- `--link` / `--relink`: force interactive browser agent registration even if `agent.env` already exists
 - `--token-file <path>`: read `SSH_AGENT_TOKEN` from a file instead of CLI/env
 - `--no-ssh-ca`: skip configuring `/etc/ssh/sshd_config.d/45-beyond-home-ca.conf`, `/etc/ssh/beyond_home_user_ca.pub`, and `/etc/ssh/auth_principals/*`
 - `--ca-pubkey-file <path>`: use a local Ed25519 CA public key file instead of fetching `${IDP_URL}/api/ssh/ca.pub`
@@ -114,6 +132,6 @@ Add `--keep-config` with `--uninstall` to preserve `/etc/beyond-home-ssh-agent/a
 Tag a commit with `vX.Y.Z` and push the tag; `.github/workflows/release-ssh-agent.yml` runs tests, builds static Linux binaries (`amd64`, `arm64`, `armv7`, `riscv64`), copies `scripts/install.sh`, generates `SHA256SUMS`, and publishes them to the GitHub Release:
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```

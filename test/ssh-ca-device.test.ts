@@ -28,6 +28,7 @@ import type {
   D1DatabaseLike,
   D1PreparedStatementLike,
   Env,
+  SshAgentLinkCreateInput,
   SshLoginSessionCreateInput,
   SshLoginSessionWaitResult,
 } from "../src/types.ts";
@@ -111,11 +112,37 @@ class MemoryCoordinatorNamespace implements AuthCoordinatorNamespace {
         }
       >();
       const sshWaiters = new Map<string, Set<() => void>>();
-      const notifySsh = (code: string) => {
-        const set = sshWaiters.get(code);
+      const sshLinks = new Map<
+        string,
+        SshAgentLinkCreateInput & {
+          status: "pending" | "approved" | "denied" | "consumed";
+          resultJson: string | null;
+          createdAt: number;
+          expiresAt: number;
+        }
+      >();
+      const sshLinkWaiters = new Map<string, Set<() => void>>();
+      const notifyMap = (map: Map<string, Set<() => void>>, code: string) => {
+        const set = map.get(code);
         if (!set) return;
-        sshWaiters.delete(code);
+        map.delete(code);
         for (const fn of set) fn();
+      };
+      const notifySsh = (code: string) => notifyMap(sshWaiters, code);
+      const notifySshLink = (code: string) => notifyMap(sshLinkWaiters, code);
+      const inspectSshLink = (code: string): SshLoginSessionWaitResult => {
+        const row = sshLinks.get(code);
+        if (!row) return { status: "not_found" };
+        if (row.expiresAt <= Date.now()) return { status: "expired" };
+        if (row.status === "denied") return { status: "denied" };
+        if (row.status === "consumed") return { status: "not_found" };
+        if (row.status === "approved") {
+          const out = row.resultJson;
+          row.status = "consumed";
+          row.resultJson = null;
+          return { status: "approved", resultJson: out };
+        }
+        return { status: "pending" };
       };
       const inspectSsh = (code: string): SshLoginSessionWaitResult => {
         const row = sshSessions.get(code);
@@ -197,6 +224,7 @@ class MemoryCoordinatorNamespace implements AuthCoordinatorNamespace {
             clientIp: row.clientIp,
             clientVersion: row.clientVersion,
             publicKey: row.publicKey,
+            agentId: row.agentId ?? null,
             status: row.expiresAt <= Date.now() ? "expired" : row.status,
             createdAt: row.createdAt,
             expiresAt: row.expiresAt,
@@ -242,6 +270,72 @@ class MemoryCoordinatorNamespace implements AuthCoordinatorNamespace {
           }
           return inspectSsh(code);
         },
+        async createSshLinkSession(input) {
+          const cur = sshLinks.get(input.code);
+          if (cur && cur.expiresAt > Date.now()) return false;
+          const now = Date.now();
+          sshLinks.set(input.code, {
+            ...input,
+            status: "pending",
+            resultJson: null,
+            createdAt: now,
+            expiresAt: now + input.ttlMs,
+          });
+          return true;
+        },
+        async getSshLinkSession(code) {
+          const row = sshLinks.get(code);
+          if (!row) return null;
+          return {
+            code: row.code,
+            routerName: row.routerName,
+            allowedUsersCsv: row.allowedUsersCsv,
+            agentIp: row.agentIp,
+            status: row.expiresAt <= Date.now() ? "expired" : row.status,
+            createdAt: row.createdAt,
+            expiresAt: row.expiresAt,
+          };
+        },
+        async resolveSshLinkSession(code, decision, resultJson) {
+          const row = sshLinks.get(code);
+          if (!row || row.expiresAt <= Date.now() || row.status !== "pending") return false;
+          row.status = decision;
+          row.resultJson = decision === "approved" ? resultJson : null;
+          notifySshLink(code);
+          return true;
+        },
+        async waitSshLinkSession(code, pollTokenHash, waitMs) {
+          const row = sshLinks.get(code);
+          if (!row) return { status: "not_found" };
+          if (row.pollTokenHash !== pollTokenHash) return { status: "unauthorized" };
+          const cur = inspectSshLink(code);
+          if (cur.status !== "pending") return cur;
+          const clamped = Math.min(Math.max(Math.floor(waitMs), 0), 20_000, Math.max(0, row.expiresAt - Date.now()));
+          if (clamped > 0) {
+            await new Promise<void>((resolve) => {
+              let done = false;
+              const finish = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                const set = sshLinkWaiters.get(code);
+                if (set) {
+                  set.delete(finish);
+                  if (set.size === 0) sshLinkWaiters.delete(code);
+                }
+                resolve();
+              };
+              const timer = setTimeout(finish, clamped);
+              let set = sshLinkWaiters.get(code);
+              if (!set) {
+                set = new Set();
+                sshLinkWaiters.set(code, set);
+              }
+              set.add(finish);
+            });
+          }
+          return inspectSshLink(code);
+        },
       };
       this.shards.set(name, stub);
     }
@@ -273,7 +367,8 @@ async function createSshTestHarness() {
   const s1 = readFileSync(new URL("../migrations/0001_init.sql", import.meta.url), "utf8");
   const s2 = readFileSync(new URL("../migrations/0002_ssh_ca.sql", import.meta.url), "utf8");
   const s3 = readFileSync(new URL("../migrations/0003_one_time_codes.sql", import.meta.url), "utf8");
-  const db = new SqliteD1Mock(`${s1}\n${s2}\n${s3}`);
+  const s4 = readFileSync(new URL("../migrations/0004_ssh_agents.sql", import.meta.url), "utf8");
+  const db = new SqliteD1Mock(`${s1}\n${s2}\n${s3}\n${s4}`);
   const coord = new MemoryCoordinatorNamespace();
 
   const oidcKp = await crypto.subtle.generateKey(
@@ -1231,5 +1326,358 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
     const ubuntuBody = (await ubuntuWait.json()) as { status: string; principals: string[] };
     assert.equal(ubuntuBody.status, "approved");
     assert.deepEqual(ubuntuBody.principals, ["ubuntu"]);
+  });
+
+  it("supports interactive SSH agent linking, group sharing, bh-agent principal isolation, owner-removal revocation, and self-service management", async () => {
+    const { db, env, adminToken, userPubOpenSsh } = await createSshTestHarness();
+
+    // Create two users: Alice (in team-alpha & j7n-access), Bob (in team-alpha & j7n-access), Carol (in team-beta only)
+    const mkUser = async (email: string, username: string, groups: string[]) => {
+      const r = await worker.fetch(
+        new Request("https://auth.example.org/api/admin/users", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ email, username, displayName: username, groups }),
+        }),
+        env,
+      );
+      assert.equal(r.status, 201);
+      return ((await r.json()) as { id: string }).id;
+    };
+    const aliceId = await mkUser("alice@example.org", "alice", ["team-alpha", "j7n-access"]);
+    const bobId = await mkUser("bob@example.org", "bob", ["team-alpha", "j7n-access"]);
+    const carolId = await mkUser("carol@example.org", "carol", ["team-beta", "j7n-access"]);
+
+    const alphaGroup = await db.prepare("SELECT id FROM groups WHERE name = 'team-alpha'").first<{ id: string }>();
+    const betaGroup = await db.prepare("SELECT id FROM groups WHERE name = 'team-beta'").first<{ id: string }>();
+    assert.ok(alphaGroup && betaGroup);
+
+    const mkSession = async (userId: string, amr: string[], id: string) => {
+      const tok = randomToken(32);
+      const nowSec = Math.floor(Date.now() / 1000);
+      await db
+        .prepare(
+          "INSERT INTO sessions (id, token_hash, user_id, purpose, amr_json, auth_time, expires_at, created_at) VALUES (?, ?, ?, 'sso', ?, ?, ?, ?)",
+        )
+        .bind(id, await sha256Hex(tok), userId, JSON.stringify(amr), nowSec, nowSec + 3600, new Date().toISOString())
+        .run();
+      return tok;
+    };
+    const aliceSess = await mkSession(aliceId, ["passkey", "hwk"], "sess-alice-link");
+    const bobSess = await mkSession(bobId, ["passkey", "hwk"], "sess-bob-link");
+    const carolSess = await mkSession(carolId, ["passkey", "hwk"], "sess-carol-link");
+    const otcSess = await mkSession(aliceId, ["otc"], "sess-alice-otc");
+    const csrf = randomToken(32);
+    const cookieFor = (tok: string) =>
+      `__Host-sso_sess=${encodeURIComponent(tok)}; __Host-csrf=${encodeURIComponent(csrf)}`;
+
+    // 1. Agent starts linking flow (no bearer required)
+    const startRes = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/agent/link/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "cf-connecting-ip": "198.51.100.77" },
+        body: JSON.stringify({ routerName: "lab-host-1", allowedUsers: ["root", "ubuntu"] }),
+      }),
+      env,
+    );
+    assert.equal(startRes.status, 201);
+    const startBody = (await startRes.json()) as { code: string; url: string; pollToken: string; expiresIn: number };
+    assert.equal(startBody.url, `https://auth.example.org/ssh/link/${startBody.code}`);
+
+    // 2. OTC session rejected on GET /ssh/link/:code and POST /api/ssh/web/link/approve
+    const otcLinkGet = await worker.fetch(
+      new Request(`https://auth.example.org/ssh/link/${startBody.code}`, {
+        headers: { Cookie: cookieFor(otcSess) },
+      }),
+      env,
+    );
+    assert.equal(otcLinkGet.status, 302);
+    const otcLinkApprove = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/web/link/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieFor(otcSess) },
+        body: JSON.stringify({ code: startBody.code }),
+      }),
+      env,
+    );
+    assert.equal(otcLinkApprove.status, 403);
+
+    // 3. Alice views GET /ssh/link/:code and sees team-alpha (not team-beta)
+    const linkPage = await worker.fetch(
+      new Request(`https://auth.example.org/ssh/link/${startBody.code}`, {
+        headers: { Cookie: cookieFor(aliceSess), "cf-connecting-ip": "203.0.113.5" },
+      }),
+      env,
+    );
+    assert.equal(linkPage.status, 200);
+    const linkHtml = await linkPage.text();
+    assert.ok(linkHtml.includes("lab-host-1"));
+    assert.ok(linkHtml.includes("team-alpha"));
+    assert.ok(!linkHtml.includes("team-beta"));
+
+    // 4. Alice cannot grant access to team-beta (which she does not belong to)
+    const badGroupApprove = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/web/link/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieFor(aliceSess) },
+        body: JSON.stringify({ code: startBody.code, name: "Alice Lab", allowedGroupId: betaGroup.id }),
+      }),
+      env,
+    );
+    assert.equal(badGroupApprove.status, 403);
+
+    // 5. Concurrent wait wakes immediately on Alice's owner-only approval
+    const waitStart = Date.now();
+    const waitPromise = worker.fetch(
+      new Request("https://auth.example.org/api/ssh/agent/link/wait", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: startBody.code, pollToken: startBody.pollToken, waitMs: 5000 }),
+      }),
+      env,
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    const okApprove = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/web/link/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieFor(aliceSess) },
+        body: JSON.stringify({ code: startBody.code, name: "Alice Lab", allowedUsers: "root,ubuntu", allowedGroupId: "" }),
+      }),
+      env,
+    );
+    assert.equal(okApprove.status, 200);
+    const waitRes = await waitPromise;
+    assert.equal(waitRes.status, 200);
+    assert.ok(Date.now() - waitStart < 500);
+    const linked = (await waitRes.json()) as { status: string; agentId: string; token: string };
+    assert.equal(linked.status, "approved");
+    assert.match(linked.agentId, /^[a-z2-9]{16}$/);
+    assert.ok(linked.token.startsWith("bha_"));
+
+    // Token wiped / single-consume on second wait
+    const replay = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/agent/link/wait", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: startBody.code, pollToken: startBody.pollToken, waitMs: 0 }),
+      }),
+      env,
+    );
+    assert.equal(replay.status, 404);
+
+    // 6. Disallowed target user rejected by /api/ssh/agent/session
+    const disallowedUserRes = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/agent/session", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${linked.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          routerName: "lab-host-1",
+          targetUser: "nobody",
+          clientIp: "198.51.100.12",
+          clientVersion: "SSH-2.0-OpenSSH_9.6",
+          publicKey: userPubOpenSsh,
+        }),
+      }),
+      env,
+    );
+    assert.equal(disallowedUserRes.status, 403);
+
+    // 7. Linked agent creates SSH login session for root; Bob (not yet granted) gets 403, Alice approves
+    const loginRes = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/agent/session", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${linked.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          routerName: "lab-host-1",
+          targetUser: "root",
+          clientIp: "198.51.100.12",
+          clientVersion: "SSH-2.0-OpenSSH_9.6",
+          publicKey: userPubOpenSsh,
+        }),
+      }),
+      env,
+    );
+    assert.equal(loginRes.status, 201);
+    const loginSess = (await loginRes.json()) as { code: string; pollToken: string };
+
+    const bobDeniedPrivate = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/web/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieFor(bobSess) },
+        body: JSON.stringify({ code: loginSess.code }),
+      }),
+      env,
+    );
+    assert.equal(bobDeniedPrivate.status, 403);
+
+    // Bob also cannot deny Alice's private agent session
+    const bobDenyBtn = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/web/deny", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieFor(bobSess) },
+        body: JSON.stringify({ code: loginSess.code }),
+      }),
+      env,
+    );
+    assert.equal(bobDenyBtn.status, 403);
+
+    // 8. Alice cannot update agent to team-beta, CAN update to team-alpha
+    const badUpdate = await worker.fetch(
+      new Request("https://auth.example.org/api/account/ssh/agents/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieFor(aliceSess) },
+        body: JSON.stringify({ agentId: linked.agentId, allowedGroupId: betaGroup.id }),
+      }),
+      env,
+    );
+    assert.equal(badUpdate.status, 403);
+
+    const goodUpdate = await worker.fetch(
+      new Request("https://auth.example.org/api/account/ssh/agents/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieFor(aliceSess) },
+        body: JSON.stringify({ agentId: linked.agentId, allowedGroupId: alphaGroup.id }),
+      }),
+      env,
+    );
+    assert.equal(goodUpdate.status, 200);
+
+    // Bob now sees the agent in shared list; Carol does not
+    const bobList = (await (
+      await worker.fetch(
+        new Request("https://auth.example.org/api/account/ssh/agents", {
+          headers: { Cookie: cookieFor(bobSess) },
+        }),
+        env,
+      )
+    ).json()) as { owned: unknown[]; shared: Array<{ id: string }> };
+    assert.equal(bobList.owned.length, 0);
+    assert.equal(bobList.shared.length, 1);
+    assert.equal(bobList.shared[0]?.id, linked.agentId);
+
+    const carolList = (await (
+      await worker.fetch(
+        new Request("https://auth.example.org/api/account/ssh/agents", {
+          headers: { Cookie: cookieFor(carolSess) },
+        }),
+        env,
+      )
+    ).json()) as { owned: unknown[]; shared: unknown[] };
+    assert.equal(carolList.shared.length, 0);
+
+    // Bob approves login and certificate carries ONLY bh-agent.<id>.root principal
+    const bobApprove = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/web/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieFor(bobSess) },
+        body: JSON.stringify({ code: loginSess.code }),
+      }),
+      env,
+    );
+    assert.equal(bobApprove.status, 200);
+    const certWait = (await (
+      await worker.fetch(
+        new Request("https://auth.example.org/api/ssh/agent/wait", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${linked.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ code: loginSess.code, pollToken: loginSess.pollToken, waitMs: 0 }),
+        }),
+        env,
+      )
+    ).json()) as { status: string; certificate: string; principals: string[] };
+    assert.equal(certWait.status, "approved");
+    const wantPrincipal = `bh-agent.${linked.agentId}.root`;
+    assert.deepEqual(certWait.principals, [wantPrincipal]);
+
+    const tmp = mkdtempSync(join(tmpdir(), "bh-agent-cert-"));
+    try {
+      const certFile = join(tmp, "id_ed25519-cert.pub");
+      writeFileSync(certFile, certWait.certificate, "utf8");
+      const out = execFileSync("ssh-keygen", ["-L", "-f", certFile], { encoding: "utf8" });
+      assert.ok(out.includes(`agent=${linked.agentId}`));
+      assert.ok(out.includes(wantPrincipal));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // 9. General /api/account/ssh/sign rejects bh-agent.* principals
+    const forgedSign = await worker.fetch(
+      new Request("https://auth.example.org/api/account/ssh/sign", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieFor(bobSess) },
+        body: JSON.stringify({ publicKey: userPubOpenSsh, principals: [wantPrincipal] }),
+      }),
+      env,
+    );
+    assert.equal(forgedSign.status, 403);
+
+    // 10. Removing owner Alice from team-alpha immediately suspends Bob's shared access
+    const loginRes2 = (await (
+      await worker.fetch(
+        new Request("https://auth.example.org/api/ssh/agent/session", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${linked.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            routerName: "lab-host-1",
+            targetUser: "ubuntu",
+            clientIp: "198.51.100.12",
+            clientVersion: "SSH-2.0-OpenSSH_9.6",
+            publicKey: userPubOpenSsh,
+          }),
+        }),
+        env,
+      )
+    ).json()) as { code: string; pollToken: string };
+    await db
+      .prepare("DELETE FROM user_groups WHERE user_id = ? AND group_id = ?")
+      .bind(aliceId, alphaGroup.id)
+      .run();
+
+    const bobAfterOwnerRemoved = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/web/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieFor(bobSess) },
+        body: JSON.stringify({ code: loginRes2.code }),
+      }),
+      env,
+    );
+    assert.equal(bobAfterOwnerRemoved.status, 403);
+
+    // 11. Alice revokes agent -> immediate 401 on agent /session and /wait
+    const revokeRes = await worker.fetch(
+      new Request("https://auth.example.org/api/account/ssh/agents/revoke", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf, Cookie: cookieFor(aliceSess) },
+        body: JSON.stringify({ agentId: linked.agentId }),
+      }),
+      env,
+    );
+    assert.equal(revokeRes.status, 200);
+
+    const postRevokeSess = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/agent/session", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${linked.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          routerName: "lab-host-1",
+          targetUser: "root",
+          clientIp: "198.51.100.12",
+          clientVersion: "SSH-2.0-OpenSSH_9.6",
+          publicKey: userPubOpenSsh,
+        }),
+      }),
+      env,
+    );
+    assert.equal(postRevokeSess.status, 401);
+
+    const postRevokeWait = await worker.fetch(
+      new Request("https://auth.example.org/api/ssh/agent/wait", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${linked.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ code: loginRes2.code, pollToken: loginRes2.pollToken, waitMs: 0 }),
+      }),
+      env,
+    );
+    assert.equal(postRevokeWait.status, 401);
   });
 });

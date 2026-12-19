@@ -12,6 +12,8 @@ import type {
   OneTimeCodeWithSessionRow,
   RecoveryCodeRow,
   SessionRow,
+  SshAgentDetailRow,
+  SshAgentRow,
   SshCertAuditRow,
   UserRow,
   WebAuthnCredentialRow,
@@ -44,6 +46,10 @@ export function getSshSessionCoordinator(env: Env, normalizedCode: string): Auth
   return env.AUTH_COORDINATOR.getByName(`ssh:${normalizedCode}`);
 }
 
+export function getSshLinkCoordinator(env: Env, normalizedCode: string): AuthCoordinatorStub {
+  return env.AUTH_COORDINATOR.getByName(`ssh-link:${normalizedCode}`);
+}
+
 export async function findUserByIdentifier(
   db: D1DatabaseLike,
   identifier: string,
@@ -66,16 +72,40 @@ export async function findUserById(db: D1DatabaseLike, userId: string): Promise<
 }
 
 export async function getUserGroups(db: D1DatabaseLike, userId: string): Promise<string[]> {
+  const groups = await getUserGroupsWithDetails(db, userId);
+  return groups.map((r) => r.name);
+}
+
+export async function getUserGroupsWithDetails(
+  db: D1DatabaseLike,
+  userId: string,
+): Promise<GroupRow[]> {
   const res = await db
     .prepare(
-      `SELECT g.name FROM groups g
+      `SELECT g.id, g.name, g.description, g.created_at FROM groups g
        INNER JOIN user_groups ug ON ug.group_id = g.id
        WHERE ug.user_id = ?
        ORDER BY g.name ASC`,
     )
     .bind(userId)
-    .all<{ name: string }>();
-  return res.results.map((r) => r.name);
+    .all<GroupRow>();
+  return res.results;
+}
+
+export async function userBelongsToGroupId(
+  db: D1DatabaseLike,
+  userId: string,
+  groupId: string,
+): Promise<GroupRow | null> {
+  return db
+    .prepare(
+      `SELECT g.id, g.name, g.description, g.created_at FROM groups g
+       INNER JOIN user_groups ug ON ug.group_id = g.id
+       WHERE ug.user_id = ? AND g.id = ?
+       LIMIT 1`,
+    )
+    .bind(userId, groupId)
+    .first<GroupRow>();
 }
 
 export async function listUserCredentials(
@@ -784,4 +814,275 @@ export async function listRevokedSshSerials(db: D1DatabaseLike): Promise<number[
     .prepare("SELECT serial FROM ssh_cert_audit WHERE revoked_at IS NOT NULL ORDER BY serial ASC")
     .all<{ serial: number }>();
   return res.results.map((r) => Number(r.serial));
+}
+
+const ALLOWED_OS_USER_RE = /^[a-zA-Z0-9._-]{1,32}$/;
+
+export function parseAllowedUsersCsv(csv: string): string[] {
+  return Array.from(
+    new Set(
+      csv
+        .split(",")
+        .map((u) => u.trim())
+        .filter((u) => ALLOWED_OS_USER_RE.test(u)),
+    ),
+  );
+}
+
+export function normalizeAllowedUsersInput(
+  input: unknown,
+  fallback: string[] = ["root", "ubuntu"],
+): { ok: true; users: string[]; csv: string } | { ok: false; error: string } {
+  let rawList: string[];
+  if (input === undefined || input === null || input === "") {
+    rawList = fallback;
+  } else if (Array.isArray(input)) {
+    rawList = input.map((item) => (typeof item === "string" ? item.trim() : ""));
+  } else if (typeof input === "string") {
+    rawList = input.split(",").map((u) => u.trim());
+  } else {
+    return { ok: false, error: "allowedUsers must be a string or array of usernames." };
+  }
+
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    if (!item) continue;
+    if (!ALLOWED_OS_USER_RE.test(item)) {
+      return { ok: false, error: `Invalid OS username in allowedUsers: ${item}` };
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      deduped.push(item);
+    }
+  }
+  if (deduped.length === 0) {
+    return { ok: false, error: "At least one allowed OS username is required." };
+  }
+  if (deduped.length > 16) {
+    return { ok: false, error: "At most 16 allowed OS usernames are supported." };
+  }
+  return { ok: true, users: deduped, csv: deduped.join(",") };
+}
+
+export async function hasAnyActiveSshAgents(db: D1DatabaseLike): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS found
+       FROM ssh_agents a
+       INNER JOIN users u ON u.id = a.owner_user_id
+       WHERE a.revoked_at IS NULL AND u.status = 'active'
+       LIMIT 1`,
+    )
+    .first<{ found: number }>();
+  return Boolean(row);
+}
+
+export async function createSshAgent(
+  db: D1DatabaseLike,
+  opts: {
+    id: string;
+    tokenHash: string;
+    tokenPrefix: string;
+    ownerUserId: string;
+    hostname: string;
+    name: string;
+    allowedUsersCsv: string;
+    allowedGroupId: string | null;
+    createdByIp: string | null;
+  },
+): Promise<{ createdAt: string }> {
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO ssh_agents (
+         id, token_hash, token_prefix, owner_user_id, hostname, name,
+         allowed_users_csv, allowed_group_id, created_by_ip,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      opts.id,
+      opts.tokenHash,
+      opts.tokenPrefix,
+      opts.ownerUserId,
+      opts.hostname,
+      opts.name,
+      opts.allowedUsersCsv,
+      opts.allowedGroupId,
+      opts.createdByIp,
+      nowIso,
+      nowIso,
+    )
+    .run();
+  return { createdAt: nowIso };
+}
+
+export async function deleteSshAgentHard(db: D1DatabaseLike, agentId: string): Promise<void> {
+  await db.prepare("DELETE FROM ssh_agents WHERE id = ?").bind(agentId).run();
+}
+
+export async function findActiveSshAgentByTokenHash(
+  db: D1DatabaseLike,
+  tokenHash: string,
+): Promise<SshAgentRow | null> {
+  return db
+    .prepare(
+      `SELECT a.*
+       FROM ssh_agents a
+       INNER JOIN users u ON u.id = a.owner_user_id
+       WHERE a.token_hash = ? AND a.revoked_at IS NULL AND u.status = 'active'
+       LIMIT 1`,
+    )
+    .bind(tokenHash)
+    .first<SshAgentRow>();
+}
+
+export async function findSshAgentDetailById(
+  db: D1DatabaseLike,
+  agentId: string,
+): Promise<SshAgentDetailRow | null> {
+  return db
+    .prepare(
+      `SELECT a.*,
+              u.email AS owner_email,
+              u.display_name AS owner_display_name,
+              u.status AS owner_status,
+              g.name AS allowed_group_name,
+              CASE
+                WHEN a.allowed_group_id IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM user_groups ug
+                  WHERE ug.user_id = a.owner_user_id AND ug.group_id = a.allowed_group_id
+                ) THEN 1
+                ELSE 0
+              END AS owner_still_in_group
+       FROM ssh_agents a
+       INNER JOIN users u ON u.id = a.owner_user_id
+       LEFT JOIN groups g ON g.id = a.allowed_group_id
+       WHERE a.id = ?
+       LIMIT 1`,
+    )
+    .bind(agentId)
+    .first<SshAgentDetailRow>();
+}
+
+export async function touchSshAgentLastSeen(
+  db: D1DatabaseLike,
+  agentId: string,
+  ipAddress: string | null,
+): Promise<void> {
+  await db
+    .prepare("UPDATE ssh_agents SET last_seen_at = ?, last_seen_ip = ? WHERE id = ?")
+    .bind(new Date().toISOString(), ipAddress ? ipAddress.slice(0, 64) : null, agentId)
+    .run();
+}
+
+export async function listUserOwnedSshAgents(
+  db: D1DatabaseLike,
+  ownerUserId: string,
+): Promise<SshAgentDetailRow[]> {
+  const res = await db
+    .prepare(
+      `SELECT a.*,
+              u.email AS owner_email,
+              u.display_name AS owner_display_name,
+              u.status AS owner_status,
+              g.name AS allowed_group_name,
+              CASE
+                WHEN a.allowed_group_id IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM user_groups ug
+                  WHERE ug.user_id = a.owner_user_id AND ug.group_id = a.allowed_group_id
+                ) THEN 1
+                ELSE 0
+              END AS owner_still_in_group
+       FROM ssh_agents a
+       INNER JOIN users u ON u.id = a.owner_user_id
+       LEFT JOIN groups g ON g.id = a.allowed_group_id
+       WHERE a.owner_user_id = ? AND a.revoked_at IS NULL
+       ORDER BY a.created_at DESC`,
+    )
+    .bind(ownerUserId)
+    .all<SshAgentDetailRow>();
+  return res.results;
+}
+
+export async function listGroupSharedSshAgentsForUser(
+  db: D1DatabaseLike,
+  userId: string,
+): Promise<SshAgentDetailRow[]> {
+  const res = await db
+    .prepare(
+      `SELECT a.*,
+              u.email AS owner_email,
+              u.display_name AS owner_display_name,
+              u.status AS owner_status,
+              g.name AS allowed_group_name,
+              1 AS owner_still_in_group
+       FROM ssh_agents a
+       INNER JOIN users u ON u.id = a.owner_user_id
+       INNER JOIN groups g ON g.id = a.allowed_group_id
+       WHERE a.revoked_at IS NULL
+         AND a.owner_user_id != ?
+         AND u.status = 'active'
+         AND a.allowed_group_id IS NOT NULL
+         AND EXISTS (
+           SELECT 1 FROM user_groups ug_me
+           WHERE ug_me.user_id = ? AND ug_me.group_id = a.allowed_group_id
+         )
+         AND EXISTS (
+           SELECT 1 FROM user_groups ug_owner
+           WHERE ug_owner.user_id = a.owner_user_id AND ug_owner.group_id = a.allowed_group_id
+         )
+       ORDER BY a.name ASC, a.created_at DESC`,
+    )
+    .bind(userId, userId)
+    .all<SshAgentDetailRow>();
+  return res.results;
+}
+
+export async function updateUserSshAgent(
+  db: D1DatabaseLike,
+  opts: {
+    id: string;
+    ownerUserId: string;
+    name: string;
+    allowedUsersCsv: string;
+    allowedGroupId: string | null;
+  },
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `UPDATE ssh_agents
+       SET name = ?, allowed_users_csv = ?, allowed_group_id = ?, updated_at = ?
+       WHERE id = ? AND owner_user_id = ? AND revoked_at IS NULL`,
+    )
+    .bind(
+      opts.name,
+      opts.allowedUsersCsv,
+      opts.allowedGroupId,
+      new Date().toISOString(),
+      opts.id,
+      opts.ownerUserId,
+    )
+    .run();
+  return res.meta.changes === 1;
+}
+
+export async function revokeUserSshAgent(
+  db: D1DatabaseLike,
+  opts: {
+    id: string;
+    ownerUserId: string;
+  },
+): Promise<boolean> {
+  const nowIso = new Date().toISOString();
+  const res = await db
+    .prepare(
+      `UPDATE ssh_agents
+       SET revoked_at = ?, updated_at = ?
+       WHERE id = ? AND owner_user_id = ? AND revoked_at IS NULL`,
+    )
+    .bind(nowIso, nowIso, opts.id, opts.ownerUserId)
+    .run();
+  return res.meta.changes === 1;
 }

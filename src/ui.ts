@@ -41,6 +41,27 @@ export interface DevicePageProps {
   decision?: "approved" | "denied";
 }
 
+export interface GroupSummary {
+  id: string;
+  name: string;
+}
+
+export interface SshAgentSummary {
+  id: string;
+  tokenPrefix: string;
+  hostname: string;
+  name: string;
+  allowedUsers: string[];
+  allowedGroupId: string | null;
+  allowedGroupName: string | null;
+  ownerEmail: string;
+  ownerDisplayName: string;
+  ownerStillInGroup: boolean;
+  lastSeenAt: string | null;
+  lastSeenIp: string | null;
+  createdAt: string;
+}
+
 export interface SshApprovePageProps {
   userEmail: string;
   displayName: string;
@@ -50,6 +71,25 @@ export interface SshApprovePageProps {
   routerName?: string;
   targetUser?: string;
   sshClientIp?: string;
+  browserIp?: string;
+  expiresAt?: number;
+  agentOwnerEmail?: string;
+  accessGrantLabel?: string;
+  canDecide?: boolean;
+  error?: string;
+  decision?: "approved" | "denied";
+}
+
+export interface SshLinkPageProps {
+  userEmail: string;
+  displayName: string;
+  groups: string[];
+  groupOptions: GroupSummary[];
+  csrfToken: string;
+  userCode?: string;
+  routerName?: string;
+  allowedUsersCsv?: string;
+  agentIp?: string;
   browserIp?: string;
   expiresAt?: number;
   error?: string;
@@ -98,6 +138,10 @@ export interface EnrollPageProps {
   currentSessionId?: string;
   oneTimeCodes?: OtcSummary[];
   activeSessions?: ActiveSessionSummary[];
+  issuerUrl?: string;
+  userGroupOptions?: GroupSummary[];
+  ownedSshAgents?: SshAgentSummary[];
+  sharedSshAgents?: SshAgentSummary[];
   flashMessage?: string;
   error?: string;
 }
@@ -349,6 +393,99 @@ function renderSessionItem(sess: ActiveSessionSummary): string {
     `</div>` +
     `</div>` +
     `<div class="cred-actions">${actionHtml}</div>` +
+    `</li>`
+  );
+}
+
+function renderOwnedSshAgentItem(
+  agent: SshAgentSummary,
+  groupOptions: ReadonlyArray<GroupSummary>,
+): string {
+  const usersCsv = agent.allowedUsers.join(",");
+  const hasGroup = Boolean(agent.allowedGroupId);
+  const accessBadge = hasGroup
+    ? agent.ownerStillInGroup
+      ? `<span class="badge badge-group">Shared: ${escapeHtml(agent.allowedGroupName ?? "Group")}</span>`
+      : `<span class="badge badge-warning">Group access paused</span>`
+    : `<span class="badge badge-neutral">Owner only</span>`;
+  const lastSeen = agent.lastSeenAt
+    ? `${agent.lastSeenAt}${agent.lastSeenIp ? ` (${agent.lastSeenIp})` : ""}`
+    : "Never";
+
+  const staleOption =
+    agent.allowedGroupId &&
+    !groupOptions.some((g) => g.id === agent.allowedGroupId)
+      ? `<option value="${escapeHtml(agent.allowedGroupId)}" selected disabled>${escapeHtml(agent.allowedGroupName ?? "Removed group")} (you are no longer a member)</option>`
+      : "";
+  const optionRows =
+    `<option value=""${agent.allowedGroupId ? "" : " selected"}>Only me (private)</option>` +
+    staleOption +
+    groupOptions
+      .map(
+        (g) =>
+          `<option value="${escapeHtml(g.id)}"${agent.allowedGroupId === g.id ? " selected" : ""}>Group: ${escapeHtml(g.name)}</option>`,
+      )
+      .join("");
+
+  return (
+    `<li class="cred-item ssh-agent-item" data-agent-id="${escapeHtml(agent.id)}">` +
+    `<div class="cred-meta ssh-agent-meta">` +
+    `<div class="cred-title-row">` +
+    `<span class="cred-name ssh-agent-title">${escapeHtml(agent.name)}</span>` +
+    `<span class="badge badge-neutral input-mono">${escapeHtml(agent.id)}</span>` +
+    `<span class="badge badge-muted input-mono">${escapeHtml(agent.tokenPrefix)}…</span>` +
+    accessBadge +
+    `</div>` +
+    `<div class="cred-dates">` +
+    `<span>Host: ${escapeHtml(agent.hostname)}</span>` +
+    `<span class="dot-sep" aria-hidden="true">·</span>` +
+    `<span>Last seen: ${escapeHtml(lastSeen)}</span>` +
+    `</div>` +
+    `<div class="ssh-agent-edit-grid">` +
+    `<div class="field">` +
+    `<label class="field-label">Display name</label>` +
+    `<input class="input ssh-agent-name-input" type="text" maxlength="64" value="${escapeHtml(agent.name)}">` +
+    `</div>` +
+    `<div class="field">` +
+    `<label class="field-label">Allowed OS users</label>` +
+    `<input class="input input-mono ssh-agent-users-input" type="text" value="${escapeHtml(usersCsv)}" placeholder="root,ubuntu">` +
+    `</div>` +
+    `<div class="field">` +
+    `<label class="field-label">Grant access to</label>` +
+    `<select class="input ssh-agent-group-select">${optionRows}</select>` +
+    `</div>` +
+    `</div>` +
+    `</div>` +
+    `<div class="cred-actions">` +
+    `<button type="button" class="btn btn-secondary btn-sm" data-action="save-ssh-agent" data-agent-id="${escapeHtml(agent.id)}">Save</button>` +
+    `<button type="button" class="btn btn-danger-ghost btn-sm" data-action="revoke-ssh-agent" data-agent-id="${escapeHtml(agent.id)}">Unlink</button>` +
+    `</div>` +
+    `</li>`
+  );
+}
+
+function renderSharedSshAgentItem(agent: SshAgentSummary): string {
+  const lastSeen = agent.lastSeenAt
+    ? `${agent.lastSeenAt}${agent.lastSeenIp ? ` (${agent.lastSeenIp})` : ""}`
+    : "Never";
+  return (
+    `<li class="cred-item">` +
+    `<div class="cred-meta">` +
+    `<div class="cred-title-row">` +
+    `<span class="cred-name">${escapeHtml(agent.name)}</span>` +
+    `<span class="badge badge-neutral input-mono">${escapeHtml(agent.id)}</span>` +
+    `<span class="badge badge-group">Via group: ${escapeHtml(agent.allowedGroupName ?? "Group")}</span>` +
+    `</div>` +
+    `<div class="cred-dates">` +
+    `<span>Host: ${escapeHtml(agent.hostname)}</span>` +
+    `<span class="dot-sep" aria-hidden="true">·</span>` +
+    `<span>Owner: ${escapeHtml(agent.ownerEmail)}</span>` +
+    `<span class="dot-sep" aria-hidden="true">·</span>` +
+    `<span>Users: ${escapeHtml(agent.allowedUsers.join(", "))}</span>` +
+    `<span class="dot-sep" aria-hidden="true">·</span>` +
+    `<span>Last seen: ${escapeHtml(lastSeen)}</span>` +
+    `</div>` +
+    `</div>` +
     `</li>`
   );
 }
@@ -610,6 +747,18 @@ export function renderSshApprovePage(props: SshApprovePageProps): string {
       `<span class="field-label">SSH Client IP</span>` +
       `<span class="input-mono">${escapeHtml(props.sshClientIp ?? "unknown")}</span>` +
       `</div>` +
+      (props.agentOwnerEmail
+        ? `<div class="device-client-row">` +
+          `<span class="field-label">Agent Owner</span>` +
+          `<span class="input-mono">${escapeHtml(props.agentOwnerEmail)}</span>` +
+          `</div>`
+        : "") +
+      (props.accessGrantLabel
+        ? `<div class="device-client-row">` +
+          `<span class="field-label">Access Grant</span>` +
+          `<div class="scope-badges"><span class="badge badge-group">${escapeHtml(props.accessGrantLabel)}</span></div>` +
+          `</div>`
+        : "") +
       `</div>`
     : "";
 
@@ -634,7 +783,8 @@ export function renderSshApprovePage(props: SshApprovePageProps): string {
         ? "SSH login denied. No certificate was issued. You may close this window."
         : "";
 
-  const formWrapClass = props.decision ? "hidden" : "stack-sm";
+  const formWrapClass =
+    props.decision || props.canDecide === false ? "hidden" : "stack-sm";
   const readonlyAttr = hasSession ? " readonly" : "";
 
   const content =
@@ -682,6 +832,119 @@ export function renderSshApprovePage(props: SshApprovePageProps): string {
     bodyClass: "body-portal",
     rootAttrs: {
       "data-page": "ssh-approve",
+      "data-csrf": props.csrfToken,
+    },
+    content,
+  });
+}
+
+export function renderSshLinkPage(props: SshLinkPageProps): string {
+  const errorBanner = props.error
+    ? `<div class="alert alert-error" role="alert" id="global-alert">${escapeHtml(props.error)}</div>`
+    : `<div class="alert alert-error hidden" role="alert" id="global-alert"></div>`;
+
+  const hasSession = Boolean(props.routerName && props.userCode);
+  const ipMismatch = Boolean(
+    hasSession &&
+      props.agentIp &&
+      props.browserIp &&
+      props.agentIp !== props.browserIp,
+  );
+  const ipWarningBanner = ipMismatch
+    ? `<div class="alert alert-warning" role="alert">The agent link request originated from <strong>${escapeHtml(props.agentIp ?? "")}</strong>, while your browser IP is <strong>${escapeHtml(props.browserIp ?? "")}</strong>. Only link if you started this installation.</div>`
+    : "";
+
+  const detailsBox = hasSession
+    ? `<div class="device-client-box">` +
+      `<div class="device-client-row">` +
+      `<span class="field-label">Agent Hostname</span>` +
+      `<span class="device-client-name">${escapeHtml(props.routerName ?? "")}</span>` +
+      `</div>` +
+      `<div class="device-client-row">` +
+      `<span class="field-label">Agent IP</span>` +
+      `<span class="input-mono">${escapeHtml(props.agentIp ?? "unknown")}</span>` +
+      `</div>` +
+      `<div class="device-client-row">` +
+      `<span class="field-label">Owner</span>` +
+      `<span class="input-mono">${escapeHtml(props.userEmail)}</span>` +
+      `</div>` +
+      `</div>`
+    : "";
+
+  const groupOptionRows =
+    `<option value="" selected>Only me (${escapeHtml(props.userEmail)})</option>` +
+    props.groupOptions
+      .map((g) => `<option value="${escapeHtml(g.id)}">Group: ${escapeHtml(g.name)}</option>`)
+      .join("");
+
+  const decisionClass =
+    props.decision === "approved"
+      ? "device-decision-box alert-success"
+      : props.decision === "denied"
+        ? "device-decision-box alert-error"
+        : "device-decision-box hidden";
+
+  const formWrapClass = props.decision ? "hidden" : "stack-sm";
+  const readonlyAttr = hasSession ? " readonly" : "";
+
+  const content =
+    renderPortalHeader({
+      displayName: props.displayName,
+      userEmail: props.userEmail,
+      groups: props.groups,
+    }) +
+    `<main class="auth-center">` +
+    `<section class="card auth-card" aria-labelledby="ssh-link-heading">` +
+    `<header class="brand-header">` +
+    `<div class="brand-row">${BRAND_MARK_SVG}<span class="brand-name">Link SSH Agent</span></div>` +
+    `<h1 id="ssh-link-heading" class="card-title">Register SSH agent</h1>` +
+    `<p class="card-subtitle">Verify the code shown by the installer and choose who can approve SSH logins to this host.</p>` +
+    `</header>` +
+    errorBanner +
+    ipWarningBanner +
+    detailsBox +
+    `<section id="ssh-link-decision-panel" class="${decisionClass}" role="status">` +
+    `<h2 id="ssh-link-decision-title" class="section-title"></h2>` +
+    `<p id="ssh-link-decision-body" class="panel-hint"></p>` +
+    `<a class="btn btn-secondary btn-sm" href="/account">Manage SSH Agents</a>` +
+    `</section>` +
+    `<div id="ssh-link-form-section" class="${formWrapClass}">` +
+    `<form id="form-ssh-link" class="stack-sm" novalidate>` +
+    `<div class="field">` +
+    `<label class="field-label" for="ssh-link-code">Verification code</label>` +
+    `<input id="ssh-link-code" class="input input-mono device-code-input" type="text" name="code" autocomplete="one-time-code" maxlength="16" placeholder="XXXX-XXXX" value="${escapeHtml(props.userCode ?? "")}"${readonlyAttr} required>` +
+    `</div>` +
+    `<div class="field">` +
+    `<label class="field-label" for="ssh-link-name">Display name</label>` +
+    `<input id="ssh-link-name" class="input" type="text" name="name" maxlength="64" placeholder="my-server" value="${escapeHtml(props.routerName ?? "")}">` +
+    `</div>` +
+    `<div class="field">` +
+    `<label class="field-label" for="ssh-link-users">Allowed OS accounts <span class="label-optional">(comma-separated)</span></label>` +
+    `<input id="ssh-link-users" class="input input-mono" type="text" name="allowedUsers" placeholder="root,ubuntu" value="${escapeHtml(props.allowedUsersCsv ?? "root,ubuntu")}">` +
+    `</div>` +
+    `<div class="field">` +
+    `<label class="field-label" for="ssh-link-group">Grant SSH access to</label>` +
+    `<select id="ssh-link-group" class="input" name="allowedGroupId">${groupOptionRows}</select>` +
+    `<p class="panel-hint">Only members of the selected group (while you remain in that group) can approve logins to this agent. You can change or revoke this anytime in /account.</p>` +
+    `</div>` +
+    `<div class="row-actions device-actions">` +
+    `<button type="submit" id="btn-ssh-link-approve" class="btn btn-primary" data-ssh-link-action="approve">Link SSH Agent</button>` +
+    `<button type="button" id="btn-ssh-link-deny" class="btn btn-danger-ghost" data-ssh-link-action="deny">Deny</button>` +
+    `</div>` +
+    `</form>` +
+    `</div>` +
+    `<footer class="card-footer">` +
+    `<span class="footer-meta">Signed in as ${escapeHtml(props.userEmail)}</span>` +
+    `<a class="footer-link" href="/account">Account</a>` +
+    `</footer>` +
+    `</section>` +
+    `</main>`;
+
+  return renderDocument({
+    title: "Link SSH agent · j7n Zero-Trust SSO",
+    bodyClass: "body-portal",
+    rootAttrs: {
+      "data-page": "ssh-link",
       "data-csrf": props.csrfToken,
     },
     content,
@@ -741,8 +1004,46 @@ export function renderEnrollPage(props: EnrollPageProps): string {
   const sessionsEmptyClass = sessionsList.length ? "empty-state hidden" : "empty-state";
   const otherSessionsCount = sessionsList.filter((s) => !s.isCurrent).length;
 
+  const groupOptions = props.userGroupOptions ?? [];
+  const ownedAgents = props.ownedSshAgents ?? [];
+  const ownedAgentsHtml = ownedAgents.length
+    ? ownedAgents.map((agent) => renderOwnedSshAgentItem(agent, groupOptions)).join("")
+    : "";
+  const ownedAgentsEmptyClass = ownedAgents.length ? "empty-state hidden" : "empty-state";
+  const sharedAgents = props.sharedSshAgents ?? [];
+  const sharedAgentsSection = sharedAgents.length
+    ? `<div class="otc-history">` +
+      `<h3 class="section-subtitle">Shared with your groups</h3>` +
+      `<ul id="shared-ssh-agents-list" class="cred-list">${sharedAgents.map(renderSharedSshAgentItem).join("")}</ul>` +
+      `</div>`
+    : "";
+  const installIdpUrl = (props.issuerUrl ?? `https://${props.rpId}`).replace(/\/+$/, "");
+  const installCmd = `curl -fsSL https://raw.githubusercontent.com/tianshome/beyond-home/main/scripts/install.sh | sudo bash -s -- --idp-url ${installIdpUrl}`;
+
   const trustedPortalCards = props.isTrustedPortal
-    ? `<section class="card creds-card" aria-labelledby="otc-heading">` +
+    ? `<section class="card creds-card" aria-labelledby="ssh-agents-heading">` +
+      `<div class="card-head">` +
+      `<div>` +
+      `<h2 id="ssh-agents-heading" class="section-title">Registered SSH Agents</h2>` +
+      `<p class="panel-hint">Link Linux hosts interactively without sharing global bearer tokens. Each linked agent uses isolated <code>bh-agent.&lt;id&gt;.&lt;user&gt;</code> certificate principals and can be shared with one of your identity groups.</p>` +
+      `</div>` +
+      `<a class="btn btn-secondary btn-sm" href="/ssh/link">Enter link code</a>` +
+      `</div>` +
+      `<div class="field ssh-agent-install-box">` +
+      `<label class="field-label" for="ssh-agent-install-cmd">Install &amp; link a new SSH agent</label>` +
+      `<div class="copy-row">` +
+      `<input id="ssh-agent-install-cmd" class="input input-mono" type="text" readonly value="${escapeHtml(installCmd)}">` +
+      `<button type="button" id="btn-copy-agent-install" class="btn btn-primary btn-sm">Copy command</button>` +
+      `</div>` +
+      `</div>` +
+      `<div class="otc-history">` +
+      `<h3 class="section-subtitle">Your linked agents</h3>` +
+      `<p id="ssh-agents-empty" class="${ownedAgentsEmptyClass}">No SSH agents linked to your account yet.</p>` +
+      `<ul id="ssh-agents-list" class="cred-list">${ownedAgentsHtml}</ul>` +
+      `</div>` +
+      sharedAgentsSection +
+      `</section>` +
+      `<section class="card creds-card" aria-labelledby="otc-heading">` +
       `<div class="card-head">` +
       `<div>` +
       `<h2 id="otc-heading" class="section-title">Temporary One-Time Login Code (Untrusted Device)</h2>` +
@@ -2063,10 +2364,26 @@ body {
   margin-bottom: 10px;
 }
 
+.ssh-agent-meta {
+  flex: 1 1 320px;
+}
+
+.ssh-agent-install-box {
+  margin-bottom: 16px;
+}
+
+.ssh-agent-edit-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
 @media (max-width: 780px) {
   .portal-grid,
   .ssh-form-row,
-  .otc-form-row {
+  .otc-form-row,
+  .ssh-agent-edit-grid {
     grid-template-columns: 1fr;
   }
   .user-text {
@@ -3478,6 +3795,93 @@ export const AUTH_CLIENT_JS = `(() => {
       });
     }
 
+    const copyInstallCmdBtn = document.getElementById("btn-copy-agent-install");
+    const installCmdInput = document.getElementById("ssh-agent-install-cmd");
+    if (copyInstallCmdBtn && installCmdInput) {
+      copyInstallCmdBtn.addEventListener("click", () => {
+        copyText(installCmdInput.value || "", copyInstallCmdBtn);
+      });
+    }
+
+    const sshAgentsListEl = document.getElementById("ssh-agents-list");
+    const sshAgentsEmptyEl = document.getElementById("ssh-agents-empty");
+    if (sshAgentsListEl) {
+      sshAgentsListEl.addEventListener("click", async (ev) => {
+        const target = ev.target;
+        if (!(target instanceof HTMLButtonElement)) return;
+        const action = target.getAttribute("data-action");
+        const agentId = target.getAttribute("data-agent-id");
+        if (!agentId) return;
+        const row = target.closest(".ssh-agent-item");
+        if (!row) return;
+
+        if (action === "save-ssh-agent") {
+          clearAlerts();
+          const nameInput = row.querySelector(".ssh-agent-name-input");
+          const usersInput = row.querySelector(".ssh-agent-users-input");
+          const groupSelect = row.querySelector(".ssh-agent-group-select");
+          const name = nameInput ? nameInput.value.trim() : "";
+          const allowedUsers = usersInput ? usersInput.value.trim() : "";
+          const allowedGroupId = groupSelect ? groupSelect.value : "";
+
+          setBusy(target, true, "Saving...");
+          try {
+            const data = await apiPost("/api/account/ssh/agents/update", {
+              agentId,
+              name,
+              allowedUsers,
+              allowedGroupId,
+            });
+            const updated = data && data.agent ? data.agent : null;
+            if (updated) {
+              const titleEl = row.querySelector(".ssh-agent-title");
+              if (titleEl) titleEl.textContent = updated.name;
+              if (nameInput) nameInput.value = updated.name;
+              if (usersInput && Array.isArray(updated.allowedUsers)) {
+                usersInput.value = updated.allowedUsers.join(",");
+              }
+              const badgeEl = row.querySelector(".badge-group, .badge-neutral:last-child, .badge-warning");
+              const allBadges = row.querySelectorAll(".cred-title-row .badge");
+              const statusBadge = allBadges.length >= 3 ? allBadges[allBadges.length - 1] : badgeEl;
+              if (statusBadge) {
+                if (updated.allowedGroupId) {
+                  statusBadge.className = updated.ownerStillInGroup ? "badge badge-group" : "badge badge-warning";
+                  statusBadge.textContent = updated.ownerStillInGroup
+                    ? "Shared: " + (updated.allowedGroupName || "Group")
+                    : "Group access paused";
+                } else {
+                  statusBadge.className = "badge badge-neutral";
+                  statusBadge.textContent = "Owner only";
+                }
+              }
+            }
+            showSuccess("SSH agent settings saved.");
+          } catch (err) {
+            showError(err && err.message ? err.message : "Could not update SSH agent.");
+          } finally {
+            setBusy(target, false);
+          }
+          return;
+        }
+
+        if (action === "revoke-ssh-agent") {
+          clearAlerts();
+          setBusy(target, true, "Unlinking...");
+          try {
+            await apiPost("/api/account/ssh/agents/revoke", { agentId });
+            row.remove();
+            if (!sshAgentsListEl.querySelector(".ssh-agent-item") && sshAgentsEmptyEl) {
+              sshAgentsEmptyEl.classList.remove("hidden");
+            }
+            showSuccess("SSH agent unlinked and its token was revoked immediately.");
+          } catch (err) {
+            setBusy(target, false);
+            showError(err && err.message ? err.message : "Could not unlink SSH agent.");
+          }
+        }
+      });
+    }
+
     const sessionsListEl = document.getElementById("sessions-list");
     const revokeOthersBtn = document.getElementById("btn-revoke-other-sessions");
 
@@ -3642,6 +4046,89 @@ export const AUTH_CLIENT_JS = `(() => {
     }
   }
 
+  function initSshLinkPage() {
+    const form = document.getElementById("form-ssh-link");
+    const codeInput = document.getElementById("ssh-link-code");
+    const nameInput = document.getElementById("ssh-link-name");
+    const usersInput = document.getElementById("ssh-link-users");
+    const groupSelect = document.getElementById("ssh-link-group");
+    const approveBtn = document.getElementById("btn-ssh-link-approve");
+    const denyBtn = document.getElementById("btn-ssh-link-deny");
+    const formSection = document.getElementById("ssh-link-form-section");
+    const decisionPanel = document.getElementById("ssh-link-decision-panel");
+    const decisionTitle = document.getElementById("ssh-link-decision-title");
+    const decisionBody = document.getElementById("ssh-link-decision-body");
+
+    async function submitDecision(action) {
+      clearAlerts();
+      const code = codeInput ? codeInput.value.trim().toUpperCase() : "";
+      if (!code) {
+        showError("Enter the verification code shown by the SSH agent installer.");
+        if (codeInput) codeInput.focus();
+        return;
+      }
+      const isApprove = action === "approve";
+      const activeBtn = isApprove ? approveBtn : denyBtn;
+      const otherBtn = isApprove ? denyBtn : approveBtn;
+      setBusy(activeBtn, true, isApprove ? "Linking..." : "Denying...");
+      if (otherBtn) otherBtn.disabled = true;
+      try {
+        const payload = isApprove
+          ? {
+              code,
+              name: nameInput ? nameInput.value.trim() : "",
+              allowedUsers: usersInput ? usersInput.value.trim() : "",
+              allowedGroupId: groupSelect ? groupSelect.value : "",
+            }
+          : { code };
+        const data = await apiPost(
+          isApprove ? "/api/ssh/web/link/approve" : "/api/ssh/web/link/deny",
+          payload,
+        );
+        if (formSection) formSection.classList.add("hidden");
+        if (decisionPanel) {
+          decisionPanel.className = "device-decision-box " + (isApprove ? "alert-success" : "alert-error");
+        }
+        if (decisionTitle) {
+          decisionTitle.textContent = isApprove ? "SSH agent linked" : "Agent linking denied";
+        }
+        if (decisionBody) {
+          if (isApprove) {
+            const agent = data && data.agent ? data.agent : null;
+            const scopeMsg =
+              agent && agent.allowedGroupName
+                ? " Shared with group " + agent.allowedGroupName + "."
+                : " Accessible only to you.";
+            decisionBody.textContent =
+              "SSH agent linked" +
+              (agent && agent.id ? " (" + agent.id + ")" : "") +
+              " — return to your terminal to finish setup." +
+              scopeMsg;
+          } else {
+            decisionBody.textContent =
+              "Agent linking denied. No agent credential was created. You may close this window.";
+          }
+        }
+      } catch (err) {
+        setBusy(activeBtn, false);
+        if (otherBtn) otherBtn.disabled = false;
+        showError(err && err.message ? err.message : "Could not complete SSH agent linking.");
+      }
+    }
+
+    if (form) {
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        submitDecision("approve");
+      });
+    }
+    if (denyBtn) {
+      denyBtn.addEventListener("click", () => {
+        submitDecision("deny");
+      });
+    }
+  }
+
   bindLogoutButton();
   if (page === "login") {
     initLoginPage();
@@ -3651,6 +4138,8 @@ export const AUTH_CLIENT_JS = `(() => {
     initDevicePage();
   } else if (page === "ssh-approve") {
     initSshApprovePage();
+  } else if (page === "ssh-link") {
+    initSshLinkPage();
   }
 })();
 `;

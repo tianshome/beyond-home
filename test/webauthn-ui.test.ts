@@ -13,6 +13,7 @@ import {
   renderLogoutPage,
   renderQrSvg,
   renderSshApprovePage,
+  renderSshLinkPage,
 } from "../src/ui.ts";
 import type { WebAuthnCredentialRow } from "../src/types.ts";
 
@@ -118,6 +119,42 @@ describe("QR and UI escaping / CSP invariants", () => {
         ],
         isTrustedPortal: true,
         currentSessionId: "sess-1",
+        issuerUrl: "https://auth.example.org",
+        userGroupOptions: [{ id: "grp-1", name: xss }],
+        ownedSshAgents: [
+          {
+            id: "abcdefgh23456789",
+            tokenPrefix: "bha_123456",
+            hostname: xss,
+            name: xss,
+            allowedUsers: ["root", "ubuntu"],
+            allowedGroupId: "grp-1",
+            allowedGroupName: xss,
+            ownerEmail: `${xss}@example.org`,
+            ownerDisplayName: xss,
+            ownerStillInGroup: true,
+            lastSeenAt: "2026-12-19T00:00:00Z",
+            lastSeenIp: "198.51.100.1",
+            createdAt: "2026-12-19T00:00:00Z",
+          },
+        ],
+        sharedSshAgents: [
+          {
+            id: "jklmnpqr23456789",
+            tokenPrefix: "bha_abcdef",
+            hostname: xss,
+            name: xss,
+            allowedUsers: ["ubuntu"],
+            allowedGroupId: "grp-1",
+            allowedGroupName: xss,
+            ownerEmail: `${xss}@example.org`,
+            ownerDisplayName: xss,
+            ownerStillInGroup: true,
+            lastSeenAt: null,
+            lastSeenIp: null,
+            createdAt: "2026-12-19T00:00:00Z",
+          },
+        ],
         oneTimeCodes: [
           {
             id: "otc-1",
@@ -191,6 +228,20 @@ describe("QR and UI escaping / CSP invariants", () => {
         targetUser: "root",
         sshClientIp: xss,
         browserIp: "203.0.113.1",
+        agentOwnerEmail: `${xss}@example.org`,
+        accessGrantLabel: xss,
+      }),
+      renderSshLinkPage({
+        userEmail: `${xss}@example.org`,
+        displayName: xss,
+        groups: [xss],
+        groupOptions: [{ id: "grp-1", name: xss }],
+        csrfToken: "csrf-123",
+        userCode: "BCDF-GHJK",
+        routerName: xss,
+        allowedUsersCsv: "root,ubuntu",
+        agentIp: xss,
+        browserIp: "203.0.113.1",
       }),
       renderErrorPage({ status: 400, title: xss, message: xss }),
     ];
@@ -198,11 +249,15 @@ describe("QR and UI escaping / CSP invariants", () => {
     assert.ok(pages[0]?.includes('id="tab-otc"'));
     assert.ok(pages[0]?.includes('href="/logout"'));
     assert.ok(pages[1]?.includes('id="form-otc-create"'));
+    assert.ok(pages[1]?.includes('id="ssh-agents-list"'));
+    assert.ok(pages[1]?.includes('id="shared-ssh-agents-list"'));
     assert.ok(pages[1]?.includes('id="sessions-list"'));
     assert.ok(pages[3]?.includes("Temporary Session (Untrusted Device)"));
     assert.ok(!pages[3]?.includes('href="/account"'));
     assert.ok(pages[4]?.includes('id="btn-logout-access"'));
     assert.ok(pages[4]?.includes('id="btn-logout"'));
+    assert.ok(pages[7]?.includes('id="form-ssh-link"'));
+    assert.ok(pages[7]?.includes('id="ssh-link-group"'));
 
     for (const html of pages) {
       assert.ok(!html.includes("<script>alert(1)</script>"));
