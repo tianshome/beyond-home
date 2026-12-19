@@ -1854,8 +1854,40 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
       coord.waitSshSession("ABCD1234", pollHash, 1000),
       coord.waitSshSession("ABCD1234", pollHash, 1000),
     ]);
-    const statuses = [w1.status, w2.status].sort();
-    assert.deepEqual(statuses, ["approved", "not_found"]);
+    const sshResults = [w1, w2];
+    const sshWinner = sshResults.find((r) => r.status === "approved");
+    const sshLoser = sshResults.find((r) => r.status === "not_found");
+    assert.ok(sshWinner, "expected exactly one approved SSH waiter");
+    assert.ok(sshLoser, "expected exactly one not_found SSH waiter");
+    assert.equal(sshWinner.resultJson, JSON.stringify({ certificate: "cert-once" }));
+    assert.equal(sshLoser.resultJson, undefined);
+    const consumedRow = sqlite
+      .prepare("SELECT status, result_json FROM ssh_sessions WHERE code = ?")
+      .get("ABCD1234") as { status: string; result_json: string | null };
+    assert.deepEqual({ ...consumedRow }, { status: "consumed", result_json: null });
+
+    // Also verify sleeping waiter woken by resolveSshSession gets payload and wipes SQLite row
+    await coord.createSshSession({
+      code: "EFGH5678",
+      pollTokenHash: pollHash,
+      routerName: "r1",
+      targetUser: "ubuntu",
+      clientIp: "198.51.100.2",
+      clientVersion: "SSH-2.0-OpenSSH_9.6",
+      publicKey: "ssh-ed25519 AAAA",
+      agentIp: "203.0.113.9",
+      ttlMs: 60_000,
+    });
+    const wakeWaitPromise = coord.waitSshSession("EFGH5678", pollHash, 5000);
+    await new Promise((r) => setTimeout(r, 20));
+    await coord.resolveSshSession("EFGH5678", "approved", JSON.stringify({ certificate: "cert-woken" }));
+    const woken = await wakeWaitPromise;
+    assert.equal(woken.status, "approved");
+    assert.equal(woken.resultJson, JSON.stringify({ certificate: "cert-woken" }));
+    const wokenConsumed = sqlite
+      .prepare("SELECT status, result_json FROM ssh_sessions WHERE code = ?")
+      .get("EFGH5678") as { status: string; result_json: string | null };
+    assert.deepEqual({ ...wokenConsumed }, { status: "consumed", result_json: null });
 
     await coord.createSshLinkSession({
       code: "WXYZ5678",
@@ -1870,7 +1902,16 @@ describe("Router agent SSH web approval (DO long-poll + least privilege + OTC is
       coord.waitSshLinkSession("WXYZ5678", pollHash, 1000),
       coord.waitSshLinkSession("WXYZ5678", pollHash, 1000),
     ]);
-    const linkStatuses = [lw1.status, lw2.status].sort();
-    assert.deepEqual(linkStatuses, ["approved", "not_found"]);
+    const linkResults = [lw1, lw2];
+    const linkWinner = linkResults.find((r) => r.status === "approved");
+    const linkLoser = linkResults.find((r) => r.status === "not_found");
+    assert.ok(linkWinner, "expected exactly one approved link waiter");
+    assert.ok(linkLoser, "expected exactly one not_found link waiter");
+    assert.equal(linkWinner.resultJson, JSON.stringify({ token: "bha_once" }));
+    assert.equal(linkLoser.resultJson, undefined);
+    const consumedLinkRow = sqlite
+      .prepare("SELECT status, result_json FROM ssh_link_sessions WHERE code = ?")
+      .get("WXYZ5678") as { status: string; result_json: string | null };
+    assert.deepEqual({ ...consumedLinkRow }, { status: "consumed", result_json: null });
   });
 });

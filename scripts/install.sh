@@ -299,7 +299,7 @@ validate_idp_url() {
     die "--idp-url must not contain whitespace."
   fi
   if [[ "$raw" == https://* ]]; then
-    if ! [[ "$raw" =~ ^https://[a-zA-Z0-9._:\[\]-]+(/[^[:space:]?#]*)?$ ]]; then
+    if ! [[ "$raw" =~ ^https://(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(:[0-9]{1,5})?(/[^[:space:]?#]*)?$ ]]; then
       die "Invalid --idp-url '${raw}'."
     fi
     return 0
@@ -1263,7 +1263,7 @@ parse_probe_endpoint() {
   elif [[ "$addr" =~ ^\[::\]:([0-9]+)$ ]]; then
     host="127.0.0.1"
     port="${BASH_REMATCH[1]}"
-  elif [[ "$addr" =~ ^\[([^\]]+)\]:([0-9]+)$ ]]; then
+  elif [[ "$addr" =~ ^\[([^]]+)\]:([0-9]+)$ ]]; then
     host="${BASH_REMATCH[1]}"
     port="${BASH_REMATCH[2]}"
   elif [[ "$addr" =~ ^([^:]+):([0-9]+)$ ]]; then

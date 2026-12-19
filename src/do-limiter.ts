@@ -354,16 +354,17 @@ export class AuthCoordinator extends DurableObject<Env> {
     if (row.status === "denied") return { status: "denied" };
     if (row.status === "consumed") return { status: "not_found" };
     if (row.status === "approved") {
+      const payload = row.result_json;
       const claimed = this.ctx.storage.sql
-        .exec<{ result_json: string | null }>(
-          "UPDATE ssh_sessions SET status = 'consumed', result_json = NULL WHERE code = ? AND status = 'approved' RETURNING result_json",
+        .exec<{ code: string }>(
+          "UPDATE ssh_sessions SET status = 'consumed', result_json = NULL WHERE code = ? AND status = 'approved' RETURNING code",
           row.code,
         )
         .toArray()[0];
       if (!claimed) {
         return { status: "not_found" };
       }
-      return { status: "approved", resultJson: claimed.result_json };
+      return { status: "approved", resultJson: payload };
     }
     return { status: "pending" };
   }
@@ -508,16 +509,17 @@ export class AuthCoordinator extends DurableObject<Env> {
     if (row.status === "denied") return { status: "denied" };
     if (row.status === "consumed") return { status: "not_found" };
     if (row.status === "approved") {
+      const payload = row.result_json;
       const claimed = this.ctx.storage.sql
-        .exec<{ result_json: string | null }>(
-          "UPDATE ssh_link_sessions SET status = 'consumed', result_json = NULL WHERE code = ? AND status = 'approved' RETURNING result_json",
+        .exec<{ code: string }>(
+          "UPDATE ssh_link_sessions SET status = 'consumed', result_json = NULL WHERE code = ? AND status = 'approved' RETURNING code",
           row.code,
         )
         .toArray()[0];
       if (!claimed) {
         return { status: "not_found" };
       }
-      return { status: "approved", resultJson: claimed.result_json };
+      return { status: "approved", resultJson: payload };
     }
     return { status: "pending" };
   }
