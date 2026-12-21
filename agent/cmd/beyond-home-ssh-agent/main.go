@@ -44,6 +44,8 @@ func main() {
 	tokenFile := flag.String("token-file", "", "Path to file containing SSH_AGENT_TOKEN (fallback if env unset)")
 	allowedUsers := flag.String("allowed-users", gateway.DefaultAllowedUsers, "Comma-separated list of permitted login accounts")
 	hostKeys := flag.String("host-keys", gateway.DefaultHostKeyPaths, "Comma-separated list of SSH host private key paths")
+	caPubKeyFile := flag.String("ca-pubkey-file", "", "Optional OpenSSH User CA public key path to enable certificate authentication")
+	principalsDir := flag.String("principals-dir", gateway.DefaultPrincipalsDir, "Directory containing per-user authorized principal files")
 	maxConcurrentAuth := flag.Int("max-concurrent-auth", gateway.DefaultMaxConcurrentAuth, "Max simultaneous pending authentications")
 	maxConnections := flag.Int("max-connections", gateway.DefaultMaxConnections, "Max simultaneous TCP connections")
 	perPrefixPerMin := flag.Int("rate-limit-per-min", gateway.DefaultPerPrefixPerMin, "Max auth attempts per minute per IP/prefix")
@@ -104,6 +106,11 @@ func main() {
 		logger.Fatal("SSH_AGENT_TOKEN env var or -token-file is required (or run 'beyond-home-ssh-agent link')")
 	}
 
+	effectiveAgentID := strings.TrimSpace(*agentID)
+	if effectiveAgentID == "" {
+		effectiveAgentID = strings.TrimSpace(os.Getenv("SSH_AGENT_ID"))
+	}
+
 	gw, err := gateway.New(gateway.Config{
 		ListenAddr:        *listenAddr,
 		UpstreamAddr:      *upstreamAddr,
@@ -112,6 +119,9 @@ func main() {
 		AgentToken:        token,
 		AllowedUsers:      strings.Split(*allowedUsers, ","),
 		HostKeyPaths:      strings.Split(*hostKeys, ","),
+		CAPubKeyPath:      strings.TrimSpace(*caPubKeyFile),
+		PrincipalsDir:     strings.TrimSpace(*principalsDir),
+		AgentID:           effectiveAgentID,
 		MaxConcurrentAuth: *maxConcurrentAuth,
 		MaxConnections:    *maxConnections,
 		PerPrefixPerMin:   *perPrefixPerMin,

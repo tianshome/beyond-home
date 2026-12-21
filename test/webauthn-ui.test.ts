@@ -12,6 +12,7 @@ import {
   renderLoginPage,
   renderLogoutPage,
   renderQrSvg,
+  renderResetPasswordPage,
   renderSshApprovePage,
   renderSshLinkPage,
 } from "../src/ui.ts";
@@ -245,6 +246,14 @@ describe("QR and UI escaping / CSP invariants", () => {
         browserIp: "203.0.113.1",
       }),
       renderErrorPage({ status: 400, title: xss, message: xss }),
+      renderResetPasswordPage({
+        userEmail: `${xss}@example.org`,
+        displayName: xss,
+        csrfToken: "csrf-123",
+        rpId: "auth.example.org",
+        expiresAt: 1800003600,
+        error: xss,
+      }),
     ];
 
     assert.ok(pages[0]?.includes('id="tab-otc"'));
@@ -259,6 +268,7 @@ describe("QR and UI escaping / CSP invariants", () => {
     assert.ok(pages[4]?.includes('id="btn-logout"'));
     assert.ok(pages[7]?.includes('id="form-ssh-link"'));
     assert.ok(pages[7]?.includes('id="ssh-link-group"'));
+    assert.ok(pages[9]?.includes('id="form-reset-password"'));
 
     for (const html of pages) {
       assert.ok(!html.includes("<script>alert(1)</script>"));

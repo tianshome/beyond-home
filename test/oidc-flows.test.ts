@@ -123,6 +123,13 @@ class MemoryCoordinatorNamespace implements AuthCoordinatorNamespace {
           if (!item || item.expiresAt <= Date.now()) return null;
           return item.payload;
         },
+        async recordUniqueNonce(kind, key, ttlMs) {
+          const fullKey = `${kind}:${key}`;
+          const existing = challenges.get(fullKey);
+          if (existing && existing.expiresAt > Date.now()) return false;
+          challenges.set(fullKey, { payload: "1", expiresAt: Date.now() + ttlMs });
+          return true;
+        },
         async checkAndRecordTotpStep(userId, step) {
           const prev = totpSteps.get(userId);
           if (prev !== undefined && step <= prev) return false;
@@ -166,7 +173,9 @@ async function createTestHarness() {
   const schema3 = readFileSync(new URL("../migrations/0003_one_time_codes.sql", import.meta.url), "utf8");
   const schema4 = readFileSync(new URL("../migrations/0004_ssh_agents.sql", import.meta.url), "utf8");
   const schema5 = readFileSync(new URL("../migrations/0005_security_hardening.sql", import.meta.url), "utf8");
-  const db = new SqliteD1Mock(`${schema1}\n${schema2}\n${schema3}\n${schema4}\n${schema5}`);
+  const schema6 = readFileSync(new URL("../migrations/0006_password_reset.sql", import.meta.url), "utf8");
+  const schema7 = readFileSync(new URL("../migrations/0007_ssh_service_principals.sql", import.meta.url), "utf8");
+  const db = new SqliteD1Mock(`${schema1}\n${schema2}\n${schema3}\n${schema4}\n${schema5}\n${schema6}\n${schema7}`);
   const coord = new MemoryCoordinatorNamespace();
   const kp = await crypto.subtle.generateKey(
     { name: "ECDSA", namedCurve: "P-256" },

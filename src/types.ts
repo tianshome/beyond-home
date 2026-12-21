@@ -66,6 +66,7 @@ export interface AuthCoordinatorStub {
   consumeChallenge(id: string): Promise<string | null>;
   storeAuthCode(codeHash: string, payloadJson: string, ttlMs: number): Promise<void>;
   consumeAuthCode(codeHash: string): Promise<string | null>;
+  recordUniqueNonce(kind: string, key: string, ttlMs: number): Promise<boolean>;
   checkAndRecordTotpStep(userId: string, step: number): Promise<boolean>;
   createSshSession(input: SshLoginSessionCreateInput): Promise<boolean>;
   getSshSession(code: string): Promise<SshLoginSessionPublicInfo | null>;
@@ -221,6 +222,7 @@ export interface SshCertAuditRow {
   pubkey_fingerprint: string;
   amr_json: string;
   issued_via: string;
+  service_principal_id?: string | null;
   ip_address: string | null;
   valid_after: number;
   valid_before: number;
@@ -255,6 +257,35 @@ export interface SshAgentDetailRow extends SshAgentRow {
   owner_still_in_group: number;
 }
 
+export interface SshServicePrincipalRow {
+  id: string;
+  name: string;
+  owner_user_id: string;
+  auth_type: "private_key_jwt" | "bearer_token";
+  public_jwk_json: string | null;
+  token_hash: string | null;
+  token_prefix: string | null;
+  allowed_principals_json: string;
+  max_ttl_seconds: number;
+  allowed_caller_cidrs_json: string;
+  cert_source_address: string | null;
+  allow_pty: number;
+  allow_port_forwarding: number;
+  allow_agent_forwarding: number;
+  allow_user_rc: number;
+  last_used_at: string | null;
+  last_used_ip: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SshServicePrincipalDetailRow extends SshServicePrincipalRow {
+  owner_email: string;
+  owner_display_name: string;
+  owner_status: "active" | "disabled";
+}
+
 export interface InviteTokenRow {
   id: string;
   token_hash: string;
@@ -263,6 +294,23 @@ export interface InviteTokenRow {
   expires_at: number;
   used_at: string | null;
   created_at: string;
+}
+
+export interface PasswordResetTokenRow {
+  id: string;
+  token_hash: string;
+  user_id: string;
+  created_by: string;
+  created_by_ip: string | null;
+  expires_at: number;
+  used_at: string | null;
+  used_by_ip: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface PasswordResetTokenWithUserRow extends PasswordResetTokenRow {
+  user_email: string;
 }
 
 export interface RecoveryCodeRow {

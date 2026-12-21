@@ -325,6 +325,331 @@ export async function verifyJwtEs256(
   return { valid: true, header, payload };
 }
 
+export interface ClientAssertionJwk {
+  kty: "EC" | "OKP";
+  crv: "P-256" | "Ed25519";
+  x: string;
+  y?: string;
+  kid?: string;
+  alg?: "ES256" | "EdDSA";
+  use?: "sig";
+}
+
+const JTI_RE = /^[A-Za-z0-9._-]{8,128}$/;
+
+export function normalizeClientAssertionPublicJwk(raw: unknown): ClientAssertionJwk {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("publicJwk must be a JSON object.");
+  }
+  const jwk = raw as Record<string, unknown>;
+  if (jwk.kty === "EC" && jwk.crv === "P-256") {
+    if (typeof jwk.x !== "string" || !jwk.x || typeof jwk.y !== "string" || !jwk.y) {
+      throw new Error("EC P-256 publicJwk requires x and y coordinates.");
+    }
+    const out: ClientAssertionJwk = {
+      kty: "EC",
+      crv: "P-256",
+      x: jwk.x,
+      y: jwk.y,
+      alg: "ES256",
+      use: "sig",
+    };
+    if (typeof jwk.kid === "string" && jwk.kid.trim()) out.kid = jwk.kid.trim().slice(0, 64);
+    return out;
+  }
+  if (jwk.kty === "OKP" && jwk.crv === "Ed25519") {
+    if (typeof jwk.x !== "string" || !jwk.x) {
+      throw new Error("OKP Ed25519 publicJwk requires x coordinate.");
+    }
+    const out: ClientAssertionJwk = {
+      kty: "OKP",
+      crv: "Ed25519",
+      x: jwk.x,
+      alg: "EdDSA",
+      use: "sig",
+    };
+    if (typeof jwk.kid === "string" && jwk.kid.trim()) out.kid = jwk.kid.trim().slice(0, 64);
+    return out;
+  }
+  throw new Error("publicJwk must be an EC P-256 (ES256) or OKP Ed25519 (EdDSA) key.");
+}
+
+export async function verifyJwtClientAssertion(
+  token: string,
+  publicJwk: ClientAssertionJwk,
+  opts: {
+    issuer: string;
+    subject: string;
+    audience: string;
+    nowSeconds?: number;
+    clockSkewSeconds?: number;
+    maxLifetimeSeconds?: number;
+  },
+): Promise<{ valid: boolean; payload?: Record<string, unknown>; error?: string }> {
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    return { valid: false, error: "Malformed JWT assertion." };
+  }
+  let header: Record<string, unknown>;
+  let payload: Record<string, unknown>;
+  let signature: Uint8Array<ArrayBuffer>;
+  try {
+    header = JSON.parse(textDecoder.decode(base64UrlDecode(parts[0]))) as Record<string, unknown>;
+    payload = JSON.parse(textDecoder.decode(base64UrlDecode(parts[1]))) as Record<string, unknown>;
+    signature = base64UrlDecode(parts[2]);
+  } catch {
+    return { valid: false, error: "Malformed JWT assertion encoding." };
+  }
+
+  let ok = false;
+  try {
+    if (publicJwk.kty === "EC" && publicJwk.crv === "P-256") {
+      if (header.alg !== "ES256") {
+        return { valid: false, error: "JWT alg must be ES256 for P-256 key." };
+      }
+      if (publicJwk.kid && header.kid && header.kid !== publicJwk.kid) {
+        return { valid: false, error: "JWT kid mismatch." };
+      }
+      const key = await crypto.subtle.importKey(
+        "jwk",
+        {
+          kty: "EC",
+          crv: "P-256",
+          x: publicJwk.x,
+          y: publicJwk.y,
+          ext: true,
+          key_ops: ["verify"],
+        },
+        { name: "ECDSA", namedCurve: "P-256" },
+        false,
+        ["verify"],
+      );
+      ok = await crypto.subtle.verify(
+        { name: "ECDSA", hash: "SHA-256" },
+        key,
+        signature,
+        textEncoder.encode(`${parts[0]}.${parts[1]}`),
+      );
+    } else if (publicJwk.kty === "OKP" && publicJwk.crv === "Ed25519") {
+      if (header.alg !== "EdDSA") {
+        return { valid: false, error: "JWT alg must be EdDSA for Ed25519 key." };
+      }
+      if (publicJwk.kid && header.kid && header.kid !== publicJwk.kid) {
+        return { valid: false, error: "JWT kid mismatch." };
+      }
+      const key = await crypto.subtle.importKey(
+        "jwk",
+        {
+          kty: "OKP",
+          crv: "Ed25519",
+          x: publicJwk.x,
+          ext: true,
+          key_ops: ["verify"],
+        },
+        { name: "Ed25519" },
+        false,
+        ["verify"],
+      );
+      ok = await crypto.subtle.verify(
+        { name: "Ed25519" },
+        key,
+        signature,
+        textEncoder.encode(`${parts[0]}.${parts[1]}`),
+      );
+    } else {
+      return { valid: false, error: "Unsupported assertion key type." };
+    }
+  } catch {
+    return { valid: false, error: "JWT signature verification failed." };
+  }
+
+  if (!ok) {
+    return { valid: false, error: "Invalid JWT signature." };
+  }
+
+  const now = opts.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const skew = opts.clockSkewSeconds ?? 30;
+  const maxLifetime = opts.maxLifetimeSeconds ?? 120;
+
+  if (payload.iss !== opts.issuer) {
+    return { valid: false, error: "JWT iss claim mismatch." };
+  }
+  if (payload.sub !== opts.subject) {
+    return { valid: false, error: "JWT sub claim mismatch." };
+  }
+  const aud = payload.aud;
+  const audMatch = aud === opts.audience || (Array.isArray(aud) && aud.includes(opts.audience));
+  if (!audMatch) {
+    return { valid: false, error: "JWT aud claim mismatch." };
+  }
+  if (typeof payload.iat !== "number" || !Number.isFinite(payload.iat)) {
+    return { valid: false, error: "JWT missing numeric iat claim." };
+  }
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
+    return { valid: false, error: "JWT missing numeric exp claim." };
+  }
+  if (payload.exp <= payload.iat) {
+    return { valid: false, error: "JWT exp must be greater than iat." };
+  }
+  if (payload.exp - payload.iat > maxLifetime) {
+    return { valid: false, error: `JWT lifetime exceeds maximum (${maxLifetime}s).` };
+  }
+  if (now > payload.exp + skew) {
+    return { valid: false, error: "JWT assertion expired." };
+  }
+  if (now < payload.iat - skew) {
+    return { valid: false, error: "JWT assertion issued in the future." };
+  }
+  if (typeof payload.nbf === "number" && Number.isFinite(payload.nbf) && now + skew < payload.nbf) {
+    return { valid: false, error: "JWT assertion not yet valid." };
+  }
+  if (typeof payload.jti !== "string" || !JTI_RE.test(payload.jti)) {
+    return { valid: false, error: "JWT missing valid jti claim." };
+  }
+  return { valid: true, payload };
+}
+
+function parseIpv4Bytes(ip: string): Uint8Array | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const out = new Uint8Array(4);
+  for (let i = 0; i < 4; i++) {
+    const p = parts[i] ?? "";
+    if (!/^\d{1,3}$/.test(p)) return null;
+    if (p.length > 1 && p.startsWith("0")) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    out[i] = n;
+  }
+  return out;
+}
+
+function parseIpv6Bytes(rawIp: string): Uint8Array | null {
+  const ip = rawIp.trim().toLowerCase();
+  if (!ip || !ip.includes(":")) return null;
+  const zoneIdx = ip.indexOf("%");
+  const clean = zoneIdx >= 0 ? ip.slice(0, zoneIdx) : ip;
+  const halves = clean.split("::");
+  if (halves.length > 2) return null;
+
+  const parseGroups = (segment: string): number[] | null => {
+    if (!segment) return [];
+    const tokens = segment.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i] ?? "";
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const v4 = parseIpv4Bytes(tok);
+        if (!v4) return null;
+        groups.push(((v4[0] ?? 0) << 8) | (v4[1] ?? 0));
+        groups.push(((v4[2] ?? 0) << 8) | (v4[3] ?? 0));
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        groups.push(Number.parseInt(tok, 16));
+      }
+    }
+    return groups;
+  };
+
+  const left = parseGroups(halves[0] ?? "");
+  if (!left) return null;
+  let full: number[];
+  if (halves.length === 2) {
+    const right = parseGroups(halves[1] ?? "");
+    if (!right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    full = [...left, ...new Array<number>(missing).fill(0), ...right];
+  } else {
+    if (left.length !== 8) return null;
+    full = left;
+  }
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 8; i++) {
+    const g = full[i] ?? 0;
+    out[i * 2] = (g >>> 8) & 0xff;
+    out[i * 2 + 1] = g & 0xff;
+  }
+  return out;
+}
+
+function parseIpNormalized(ip: string): { version: 4 | 6; bytes: Uint8Array } | null {
+  const trimmed = ip.trim().replace(/^\[|\]$/g, "");
+  const v4 = parseIpv4Bytes(trimmed);
+  if (v4) return { version: 4, bytes: v4 };
+  const v6 = parseIpv6Bytes(trimmed);
+  if (!v6) return null;
+  // Unmap ::ffff:a.b.c.d to IPv4 so IPv4 CIDRs match IPv4-mapped addresses.
+  const isV4Mapped =
+    v6[0] === 0 &&
+    v6[1] === 0 &&
+    v6[2] === 0 &&
+    v6[3] === 0 &&
+    v6[4] === 0 &&
+    v6[5] === 0 &&
+    v6[6] === 0 &&
+    v6[7] === 0 &&
+    v6[8] === 0 &&
+    v6[9] === 0 &&
+    v6[10] === 0xff &&
+    v6[11] === 0xff;
+  if (isV4Mapped) {
+    return { version: 4, bytes: v6.slice(12, 16) };
+  }
+  return { version: 6, bytes: v6 };
+}
+
+function parseCidr(rawCidr: string): { version: 4 | 6; bytes: Uint8Array; prefix: number } | null {
+  const trimmed = rawCidr.trim();
+  if (!trimmed) return null;
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx < 0) {
+    const parsed = parseIpNormalized(trimmed);
+    if (!parsed) return null;
+    return { ...parsed, prefix: parsed.version === 4 ? 32 : 128 };
+  }
+  const ipPart = trimmed.slice(0, slashIdx);
+  const prefixPart = trimmed.slice(slashIdx + 1);
+  if (!/^\d{1,3}$/.test(prefixPart)) return null;
+  const parsed = parseIpNormalized(ipPart);
+  if (!parsed) return null;
+  const maxPrefix = parsed.version === 4 ? 32 : 128;
+  const prefix = Number(prefixPart);
+  if (prefix < 0 || prefix > maxPrefix) return null;
+  return { ...parsed, prefix };
+}
+
+export function isValidCidr(cidr: string): boolean {
+  return parseCidr(cidr) !== null;
+}
+
+export function ipMatchesCidrs(ip: string, cidrs: string[]): boolean {
+  const parsedIp = parseIpNormalized(ip);
+  if (!parsedIp) return false;
+  for (const raw of cidrs) {
+    const cidr = parseCidr(raw);
+    if (!cidr || cidr.version !== parsedIp.version) continue;
+    const fullBytes = Math.floor(cidr.prefix / 8);
+    const remBits = cidr.prefix % 8;
+    let match = true;
+    for (let i = 0; i < fullBytes; i++) {
+      if ((parsedIp.bytes[i] ?? 0) !== (cidr.bytes[i] ?? 0)) {
+        match = false;
+        break;
+      }
+    }
+    if (match && remBits > 0) {
+      const mask = (0xff << (8 - remBits)) & 0xff;
+      if (((parsedIp.bytes[fullBytes] ?? 0) & mask) !== ((cidr.bytes[fullBytes] ?? 0) & mask)) {
+        match = false;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
 export async function verifyPkceS256(
   codeVerifier: string,
   codeChallenge: string,

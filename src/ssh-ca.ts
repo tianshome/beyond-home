@@ -12,9 +12,13 @@ export const SSH_CA_COMMENT = "j7n-ssh-user-ca@auth.example.org";
 export const SSH_FRESH_MFA_SECONDS = 3600;
 
 export const AGENT_PRINCIPAL_PREFIX = "bh-agent.";
+export const SVC_PRINCIPAL_PREFIX = "bh-svc.";
+export const ANSIBLE_ROUTERS_PRINCIPAL = "j7n-ssh-ansible-routers";
+export const ANSIBLE_RO_PRINCIPAL = "j7n-ssh-ansible-ro";
 const PRINCIPAL_RE = /^[a-zA-Z0-9._-]{1,96}$/;
 const AGENT_ID_RE = /^[a-z2-9]{8,32}$/;
 const AGENT_OS_USER_RE = /^[a-zA-Z0-9._-]{1,32}$/;
+const SAFE_TAG_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
 const MFA_AMR_SET = new Set(["hwk", "otp", "passkey", "u2f", "totp"]);
 
 function concatBytes(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
@@ -258,8 +262,11 @@ export interface SignUserCertOptions {
   keyId: string;
   principals: string[];
   ttlSeconds?: number;
+  maxValidBefore?: number;
   clockSkewSeconds?: number;
   sourceAddressCidr?: string;
+  allowPty?: boolean;
+  allowUserRc?: boolean;
   allowAgentForwarding?: boolean;
   allowPortForwarding?: boolean;
   allowX11Forwarding?: boolean;
@@ -296,7 +303,13 @@ export async function signOpenSshEd25519UserCert(
   const skewNum = opts.clockSkewSeconds ?? 60;
   const ttlNum = clampSshCertTtl(opts.ttlSeconds);
   const validAfter = nowNum - skewNum;
-  const validBefore = nowNum + ttlNum;
+  let validBefore = nowNum + ttlNum;
+  if (opts.maxValidBefore !== undefined) {
+    validBefore = Math.min(validBefore, Math.floor(opts.maxValidBefore));
+    if (validBefore <= nowNum) {
+      throw new Error("Certificate lifetime cannot extend past parent certificate expiry");
+    }
+  }
 
   const nonce = new Uint8Array(new ArrayBuffer(32));
   crypto.getRandomValues(nonce);
@@ -310,10 +323,9 @@ export async function signOpenSshEd25519UserCert(
     criticalOptions["source-address"] = sshString(opts.sourceAddressCidr);
   }
 
-  const extensions: Record<string, string | Uint8Array> = {
-    "permit-pty": new Uint8Array(0),
-    "permit-user-rc": new Uint8Array(0),
-  };
+  const extensions: Record<string, string | Uint8Array> = {};
+  if (opts.allowPty !== false) extensions["permit-pty"] = new Uint8Array(0);
+  if (opts.allowUserRc !== false) extensions["permit-user-rc"] = new Uint8Array(0);
   if (opts.allowX11Forwarding) extensions["permit-X11-forwarding"] = new Uint8Array(0);
   if (opts.allowAgentForwarding) extensions["permit-agent-forwarding"] = new Uint8Array(0);
   if (opts.allowPortForwarding) extensions["permit-port-forwarding"] = new Uint8Array(0);
@@ -365,9 +377,21 @@ export function buildCertKeyId(opts: {
   routerName?: string;
   agentId?: string;
   clientIp?: string;
+  serviceName?: string;
+  parentSerial?: number;
+  runLabel?: string;
 }): string {
   const amrTag = opts.amr.length > 0 ? opts.amr.join("+") : "none";
   const parts = [`email=${opts.email}`, `amr=${amrTag}`, `via=${opts.issuedVia}`];
+  if (opts.serviceName && SAFE_TAG_RE.test(opts.serviceName)) {
+    parts.push(`svc=${opts.serviceName}`);
+  }
+  if (opts.runLabel && SAFE_TAG_RE.test(opts.runLabel)) {
+    parts.push(`run=${opts.runLabel}`);
+  }
+  if (opts.parentSerial !== undefined && Number.isInteger(opts.parentSerial) && opts.parentSerial > 0) {
+    parts.push(`parent=${opts.parentSerial}`);
+  }
   if (opts.agentId && AGENT_ID_RE.test(opts.agentId)) {
     parts.push(`agent=${opts.agentId}`);
   }
@@ -382,6 +406,305 @@ export function buildCertKeyId(opts: {
   }
   parts.push(`serial=${opts.serial}`);
   return parts.join(",");
+}
+
+export interface ParsedOpenSshEd25519UserCert {
+  serial: bigint;
+  keyId: string;
+  principals: string[];
+  validAfter: bigint;
+  validBefore: bigint;
+  criticalOptions: Record<string, string>;
+  extensions: string[];
+  userPubkeyRaw: Uint8Array<ArrayBuffer>;
+}
+
+class SshReader {
+  private offset = 0;
+  private readonly view: DataView;
+  private readonly bytes: Uint8Array<ArrayBuffer>;
+
+  constructor(bytes: Uint8Array<ArrayBuffer>) {
+    this.bytes = bytes;
+    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+
+  get remaining(): number {
+    return this.bytes.length - this.offset;
+  }
+
+  get position(): number {
+    return this.offset;
+  }
+
+  readUint32(): number {
+    if (this.remaining < 4) throw new Error("Truncated SSH uint32");
+    const val = this.view.getUint32(this.offset, false);
+    this.offset += 4;
+    return val;
+  }
+
+  readUint64(): bigint {
+    if (this.remaining < 8) throw new Error("Truncated SSH uint64");
+    const val = this.view.getBigUint64(this.offset, false);
+    this.offset += 8;
+    return val;
+  }
+
+  readStringBytes(): Uint8Array<ArrayBuffer> {
+    const len = this.readUint32();
+    if (len > this.remaining) throw new Error("Truncated SSH string");
+    const out = new Uint8Array(new ArrayBuffer(len));
+    out.set(this.bytes.subarray(this.offset, this.offset + len));
+    this.offset += len;
+    return out;
+  }
+
+  readStringText(): string {
+    return decoder.decode(this.readStringBytes());
+  }
+}
+
+function bytesEqualExact(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+export async function parseAndVerifyOpenSshEd25519UserCert(
+  certLine: string,
+  expectedCaPubkeyRaw: Uint8Array,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): Promise<ParsedOpenSshEd25519UserCert> {
+  if (expectedCaPubkeyRaw.length !== 32) {
+    throw new Error("Expected CA Ed25519 public key must be 32 bytes");
+  }
+  const parts = certLine.trim().split(/\s+/);
+  if (parts.length < 2 || parts[0] !== "ssh-ed25519-cert-v01@openssh.com" || !parts[1]) {
+    throw new Error("Expected an ssh-ed25519-cert-v01@openssh.com certificate");
+  }
+  const certBytes = base64Decode(parts[1]);
+  const r = new SshReader(certBytes);
+
+  const certTypeStr = r.readStringText();
+  if (certTypeStr !== "ssh-ed25519-cert-v01@openssh.com") {
+    throw new Error(`Unsupported certificate type: ${certTypeStr}`);
+  }
+  r.readStringBytes(); // nonce
+  const userPubkeyRaw = r.readStringBytes();
+  if (userPubkeyRaw.length !== 32) {
+    throw new Error("Invalid certificate user public key length");
+  }
+  const serial = r.readUint64();
+  const certType = r.readUint32();
+  if (certType !== 1) {
+    throw new Error("Only OpenSSH user certificates (type=1) are accepted");
+  }
+  const keyId = r.readStringText();
+
+  const principalsBuf = r.readStringBytes();
+  const pr = new SshReader(principalsBuf);
+  const principals: string[] = [];
+  while (pr.remaining > 0) {
+    const p = pr.readStringText();
+    if (!p) throw new Error("Empty principal entry in certificate");
+    principals.push(p);
+  }
+  if (principals.length === 0) {
+    throw new Error("Certificate has empty valid principals list");
+  }
+
+  const validAfter = r.readUint64();
+  const validBefore = r.readUint64();
+
+  const critBuf = r.readStringBytes();
+  const cr = new SshReader(critBuf);
+  const criticalOptions: Record<string, string> = {};
+  let prevCritKey: string | null = null;
+  while (cr.remaining > 0) {
+    const k = cr.readStringText();
+    const vBytes = cr.readStringBytes();
+    if (prevCritKey !== null && k <= prevCritKey) {
+      throw new Error("Certificate critical options are not strictly sorted");
+    }
+    prevCritKey = k;
+    if (k !== "source-address") {
+      throw new Error(`Unsupported critical option: ${k}`);
+    }
+    const vr = new SshReader(vBytes);
+    const sourceAddr = vr.readStringText();
+    if (vr.remaining !== 0) {
+      throw new Error("Malformed source-address critical option");
+    }
+    criticalOptions[k] = sourceAddr;
+  }
+
+  const extBuf = r.readStringBytes();
+  const er = new SshReader(extBuf);
+  const extensions: string[] = [];
+  let prevExtKey: string | null = null;
+  while (er.remaining > 0) {
+    const k = er.readStringText();
+    er.readStringBytes();
+    if (prevExtKey !== null && k <= prevExtKey) {
+      throw new Error("Certificate extensions are not strictly sorted");
+    }
+    prevExtKey = k;
+    extensions.push(k);
+  }
+
+  r.readStringBytes(); // reserved
+  const sigKeyBlob = r.readStringBytes();
+  const expectedSigKeyBlob = buildEd25519KeyBlob(expectedCaPubkeyRaw);
+  if (!bytesEqualExact(sigKeyBlob, expectedSigKeyBlob)) {
+    throw new Error("Certificate was not signed by the trusted CA");
+  }
+
+  const tbsEnd = r.position;
+  const sigBlob = r.readStringBytes();
+  if (r.remaining !== 0) {
+    throw new Error("Certificate has trailing bytes");
+  }
+  const sr = new SshReader(sigBlob);
+  const sigAlgo = sr.readStringText();
+  if (sigAlgo !== "ssh-ed25519") {
+    throw new Error(`Unsupported certificate signature algorithm: ${sigAlgo}`);
+  }
+  const rawSig = sr.readStringBytes();
+  if (rawSig.length !== 64 || sr.remaining !== 0) {
+    throw new Error("Invalid Ed25519 certificate signature length");
+  }
+
+  const caCryptoKey = await crypto.subtle.importKey(
+    "raw",
+    new Uint8Array(expectedCaPubkeyRaw),
+    { name: "Ed25519" },
+    false,
+    ["verify"],
+  );
+  const tbsBytes = new Uint8Array(new ArrayBuffer(tbsEnd));
+  tbsBytes.set(certBytes.subarray(0, tbsEnd));
+  const sigValid = await crypto.subtle.verify(
+    { name: "Ed25519" },
+    caCryptoKey,
+    rawSig,
+    tbsBytes,
+  );
+  if (!sigValid) {
+    throw new Error("Certificate signature verification failed");
+  }
+
+  const nowBig = BigInt(nowSeconds);
+  if (nowBig < validAfter) {
+    throw new Error("Certificate is not yet valid");
+  }
+  if (nowBig >= validBefore) {
+    throw new Error("Certificate has expired");
+  }
+
+  return {
+    serial,
+    keyId,
+    principals,
+    validAfter,
+    validBefore,
+    criticalOptions,
+    extensions,
+    userPubkeyRaw,
+  };
+}
+
+const SCOPED_SVC_PRINCIPAL_RE = /^bh-svc\.[a-z2-9]{8,32}\.([a-zA-Z0-9._-]{1,32})$/;
+const LINKED_SVC_PRINCIPAL_RE = /^bh-linked\.([a-z2-9]{8,32})\.([a-zA-Z0-9._-]{1,32})$/;
+
+function matchClientPrincipalsForTargetUser(
+  clientPrincipals: string[],
+  targetUser: string,
+  opts: { allowRootLiteral: boolean; linkedAgentId?: string },
+): string[] {
+  return clientPrincipals.filter((p) => {
+    if (!PRINCIPAL_RE.test(p)) return false;
+    if (p.startsWith(AGENT_PRINCIPAL_PREFIX)) return false;
+    const linkedMatch = LINKED_SVC_PRINCIPAL_RE.exec(p);
+    if (linkedMatch) {
+      return Boolean(
+        opts.linkedAgentId &&
+          linkedMatch[1] === opts.linkedAgentId &&
+          linkedMatch[2] === targetUser,
+      );
+    }
+    const svcMatch = SCOPED_SVC_PRINCIPAL_RE.exec(p);
+    if (svcMatch) return svcMatch[1] === targetUser;
+    if (targetUser === "root") {
+      return (
+        p === "j7n-ssh-root" ||
+        p === ANSIBLE_ROUTERS_PRINCIPAL ||
+        (opts.allowRootLiteral && p === "root")
+      );
+    }
+    if (targetUser === "ubuntu") {
+      return p === "ubuntu" || p === "j7n-ssh-admins" || p === ANSIBLE_RO_PRINCIPAL;
+    }
+    return p === targetUser || p === "j7n-ssh-admins";
+  });
+}
+
+export function resolveCertExchangePrincipals(opts: {
+  clientPrincipals: string[];
+  targetUser: string;
+  agentMode: "global" | "linked";
+  linkedAgentId?: string;
+  linkedAllowedUsers?: string[];
+  linkedIsOwner?: boolean;
+  linkedAllowGroupRoot?: boolean;
+  isServicePrincipal?: boolean;
+  ownerIsAdmin?: boolean;
+}): { ok: true; principals: string[] } | { ok: false; error: string } {
+  const targetUser = opts.targetUser.trim();
+  if (!AGENT_OS_USER_RE.test(targetUser)) {
+    return { ok: false, error: `Invalid target account: ${targetUser}` };
+  }
+  if (opts.agentMode === "linked") {
+    if (!opts.linkedAgentId || !AGENT_ID_RE.test(opts.linkedAgentId)) {
+      return { ok: false, error: "Linked agent ID is invalid." };
+    }
+    if (!opts.linkedAllowedUsers || !opts.linkedAllowedUsers.includes(targetUser)) {
+      return { ok: false, error: `Account "${targetUser}" is not allowed on this linked SSH agent.` };
+    }
+    if (!opts.linkedIsOwner && targetUser === "root" && !opts.linkedAllowGroupRoot) {
+      if (opts.isServicePrincipal === true || !opts.ownerIsAdmin) {
+        return {
+          ok: false,
+          error:
+            "Root login on this shared SSH agent is disabled for non-owner group members. The agent owner can enable it on /account.",
+        };
+      }
+    }
+    const scoped = buildLinkedAgentPrincipal(opts.linkedAgentId, targetUser);
+    const matched = matchClientPrincipalsForTargetUser(opts.clientPrincipals, targetUser, {
+      allowRootLiteral: true,
+      linkedAgentId: opts.linkedAgentId,
+    });
+    if (opts.clientPrincipals.includes(scoped) || matched.length > 0) {
+      return { ok: true, principals: [scoped] };
+    }
+    return {
+      ok: false,
+      error: `Client certificate is not authorized for account "${targetUser}" on this linked SSH agent.`,
+    };
+  }
+
+  const matched = matchClientPrincipalsForTargetUser(opts.clientPrincipals, targetUser, {
+    allowRootLiteral: false,
+  });
+
+  if (matched.length === 0) {
+    return { ok: false, error: `Client certificate is not authorized for account "${targetUser}".` };
+  }
+  return { ok: true, principals: Array.from(new Set(matched)) };
 }
 
 // OpenSSH PROTOCOL.krl constants

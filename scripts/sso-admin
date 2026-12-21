@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+resolve_script_path() {
+  local target="${BASH_SOURCE[0]}"
+  if command -v readlink >/dev/null 2>&1; then
+    if resolved="$(readlink -f "$target" 2>/dev/null)"; then
+      printf '%s\n' "$resolved"
+      return 0
+    fi
+    while [ -L "$target" ]; do
+      local dir link
+      dir="$(cd -P "$(dirname "$target")" && pwd)"
+      link="$(readlink "$target")"
+      case "$link" in
+        /*) target="$link" ;;
+        *) target="$dir/$link" ;;
+      esac
+    done
+  fi
+  printf '%s/%s\n' "$(cd -P "$(dirname "$target")" && pwd)" "$(basename "$target")"
+}
+
+SCRIPT_PATH="$(resolve_script_path)"
+SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
+REPO_ROOT="$(cd -P "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_TS="$SCRIPT_DIR/sso-admin.ts"
+
+node_ts_mode() {
+  local bin="$1"
+  [ -x "$bin" ] || return 1
+  local ver
+  ver="$("$bin" -v 2>/dev/null)" || return 1
+  ver="${ver#v}"
+  local major="${ver%%.*}"
+  local rest="${ver#*.}"
+  local minor="${rest%%.*}"
+  case "$major" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  case "$minor" in
+    ''|*[!0-9]*) minor=0 ;;
+  esac
+  if [ "$major" -ge 24 ]; then
+    printf 'native\n'
+    return 0
+  fi
+  if [ "$major" -eq 23 ]; then
+    if [ "$minor" -ge 6 ]; then
+      printf 'native\n'
+    else
+      printf 'flag\n'
+    fi
+    return 0
+  fi
+  if [ "$major" -eq 22 ]; then
+    if [ "$minor" -ge 18 ]; then
+      printf 'native\n'
+      return 0
+    fi
+    if [ "$minor" -ge 6 ]; then
+      printf 'flag\n'
+      return 0
+    fi
+  fi
+  return 1
+}
+
+run_with_node() {
+  local bin="$1"
+  local mode="$2"
+  shift 2
+  if [ "$mode" = "flag" ]; then
+    exec "$bin" --experimental-strip-types "$SCRIPT_TS" "$@"
+  fi
+  exec "$bin" "$SCRIPT_TS" "$@"
+}
+
+if [ -n "${SSO_ADMIN_NODE:-}" ]; then
+  if mode="$(node_ts_mode "$SSO_ADMIN_NODE")"; then
+    run_with_node "$SSO_ADMIN_NODE" "$mode" "$@"
+  fi
+  echo "sso-admin: SSO_ADMIN_NODE='$SSO_ADMIN_NODE' is not executable or does not support TypeScript (requires Node >= 22.6)." >&2
+  exit 1
+fi
+
+PATH_NODE="$(command -v node 2>/dev/null || true)"
+if [ -n "$PATH_NODE" ]; then
+  if mode="$(node_ts_mode "$PATH_NODE")"; then
+    run_with_node "$PATH_NODE" "$mode" "$@"
+  fi
+fi
+
+NVM_BASE="${NVM_DIR:-$HOME/.nvm}"
+if [ -d "$NVM_BASE/versions/node" ]; then
+  while IFS= read -r candidate; do
+    [ -n "$candidate" ] || continue
+    if mode="$(node_ts_mode "$candidate")"; then
+      run_with_node "$candidate" "$mode" "$@"
+    fi
+  done < <(
+    for p in "$NVM_BASE"/versions/node/v*/bin/node; do
+      if [ -x "$p" ]; then
+        printf '%s\n' "$p"
+      fi
+    done | { sort -Vr 2>/dev/null || sort -r; }
+  )
+fi
+
+ESBUILD_BIN="$REPO_ROOT/node_modules/.bin/esbuild"
+if [ -n "$PATH_NODE" ] && [ -x "$PATH_NODE" ] && [ -x "$ESBUILD_BIN" ]; then
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/sso-admin.XXXXXX")"
+  cleanup() {
+    [ -n "${tmp_dir:-}" ] && rm -rf "$tmp_dir"
+  }
+  trap cleanup EXIT
+  "$ESBUILD_BIN" "$SCRIPT_TS" --format=esm --platform=node --target=node20 --log-level=warning --outfile="$tmp_dir/sso-admin.mjs"
+  set +e
+  SSO_REPO_ROOT="$REPO_ROOT" "$PATH_NODE" "$tmp_dir/sso-admin.mjs" "$@"
+  status=$?
+  set -e
+  exit "$status"
+fi
+
+echo "sso-admin: cannot run scripts/sso-admin.ts — requires Node >= 22.18 (native TypeScript), Node >= 22.6 (--experimental-strip-types), or Node 20 with esbuild installed via 'npm ci'." >&2
+exit 1

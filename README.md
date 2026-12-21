@@ -37,6 +37,13 @@ sudo beyond-home-ssh-agent link -idp-url https://auth.example.org -allowed-users
 
 Manage linked agents, rename hosts, update allowed OS accounts, change the granted identity group (`Only me` or one of your groups), view agents shared with your groups, or unlink/revoke tokens anytime at **`/account`**.
 
+### Programmatic Access & Dual-Mode Certificate Auth (`:2222`)
+
+Both fleet (global-token) and manually registered (interactively linked) agents run in dual mode when configured with `-ca-pubkey-file` and `-principals-dir` (enabled automatically by `scripts/install.sh` unless `--no-ssh-ca` is passed):
+- Uncertified interactive clients fall through immediately to the captive QR/URL browser approval flow.
+- Clients presenting a valid CA-signed OpenSSH user certificate (from `j7n-ssh login` or an automation service principal via `sso-admin ssh-service` + `j7n-ssh run`) authenticate silently via `POST /api/ssh/agent/cert-exchange`, which enforces revocation, `source-address`, and (for linked agents) owner/group/`allow_group_root`/`allowed_users` policy before issuing a 120s localhost-pinned upstream cert carrying only `bh-agent.<agentId>.<user>`.
+- Service principals can be scoped with standard principals (e.g. `j7n-ssh-ansible-routers`, `j7n-ssh-ansible-ro`, `root`, `ubuntu`) or linked-agent-only principals (`bh-linked.<agentId>.<user>`).
+
 ### Install (non-interactive with pre-shared token)
 
 ```bash
@@ -107,7 +114,7 @@ Add `--keep-config` with `--uninstall` to preserve `/etc/beyond-home-ssh-agent/a
 - `agent/`: Go `beyond-home-ssh-agent` daemon, ANSI QR encoder, unit tests, and cross-compilation `build.sh`.
 - `scripts/install.sh`: One-line Linux installer/upgrader/uninstaller for `beyond-home-ssh-agent`.
 - `scripts/j7n-ssh.ts`: Ephemeral SSH certificate CLI (Node 24).
-- `scripts/sso-admin.ts`: Admin CLI for users, invites, OTCs, and SSH certificate revocation.
+- `scripts/sso-admin` / `scripts/sso-admin.ts`: Admin CLI wrapper (auto-detects Node >= 22.18 / NVM or falls back to `esbuild` on Node 20) and implementation for users, invites, password resets, OTCs, and SSH certificate revocation.
 - `infra/`: Cloudflare Access / tunnel / secret setup scripts (configured via gitignored `.env.local` and `infra/local.config.json`; see `.env.example` and `infra/local.config.example.json`).
 - `docs/`: Architecture blueprint and sanitized SSH configuration examples (`docs/ssh-examples/routers_ssh_config.example`).
 - `.github/workflows/`: CI checks (`ci.yml`) and release asset publishing (`release-ssh-agent.yml`).

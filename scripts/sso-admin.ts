@@ -1,12 +1,17 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = process.env.SSO_REPO_ROOT?.trim()
+  ? resolve(process.env.SSO_REPO_ROOT.trim())
+  : fileURLToPath(new URL("..", import.meta.url));
 
 function resolveDefaultBaseUrl(): string {
   if (process.env.SSO_BASE_URL?.trim()) {
     return process.env.SSO_BASE_URL.trim().replace(/\/+$/, "");
   }
-  const localConfigPath = new URL("../infra/local.config.json", import.meta.url);
+  const localConfigPath = resolve(REPO_ROOT, "infra/local.config.json");
   if (existsSync(localConfigPath)) {
     try {
       const parsed = JSON.parse(readFileSync(localConfigPath, "utf8")) as {
@@ -23,10 +28,19 @@ function resolveDefaultBaseUrl(): string {
 }
 
 const DEFAULT_BASE_URL = resolveDefaultBaseUrl();
-const DEFAULT_TOKEN_PATH = resolve(
-  process.cwd(),
-  process.env.SSO_ADMIN_TOKEN_FILE ?? ".secrets/admin-api-token.txt",
-);
+
+function resolveDefaultTokenPath(): string {
+  if (process.env.SSO_ADMIN_TOKEN_FILE?.trim()) {
+    return resolve(process.cwd(), process.env.SSO_ADMIN_TOKEN_FILE.trim());
+  }
+  const cwdPath = resolve(process.cwd(), ".secrets/admin-api-token.txt");
+  if (existsSync(cwdPath)) {
+    return cwdPath;
+  }
+  return resolve(REPO_ROOT, ".secrets/admin-api-token.txt");
+}
+
+const DEFAULT_TOKEN_PATH = resolveDefaultTokenPath();
 
 function parseArgs(argv: string[]): { command: string[]; flags: Record<string, string> } {
   const command: string[] = [];
@@ -92,7 +106,7 @@ async function apiRequest(
 }
 
 function usage(): void {
-  console.log(`Usage: node scripts/sso-admin.ts <command> [flags]
+  console.log(`Usage: ./scripts/sso-admin <command> [flags]
 
 Commands:
   users list
@@ -101,12 +115,18 @@ Commands:
   groups list
   groups create --name <name> [--description <text>]
   invites create (--email <email> | --user-id <id>) [--ttl-hours 72] --out <file>
+  password-resets create (--email <email> | --user-id <id>) [--ttl-minutes 60] --out <file>
+  password-resets list [--user-id <id>]
+  password-resets revoke --id <resetId>
   clients list
   clients upsert --client-id <id> --name <name> --redirect-uri <uri>[,<uri2>] --secret-file <jsonOrTxt> [--no-pkce]
   ssh ca-pub
   ssh list [--user-id <id>] [--active-only]
   ssh revoke --serial <n> [--reason <text>]
   ssh mint --email <email> --pubkey-file <path> [--principals a,b] [--ttl 300] --out <cert-path>
+  ssh-service create --name <name> --email <ownerEmail> --principals <p1,p2> [--auth-type private_key_jwt|bearer_token] [--max-ttl 900] [--caller-cidrs <c1,c2>] [--source-address <cidrs>] [--allow-pty] [--allow-port-forwarding] [--allow-agent-forwarding] [--allow-user-rc] --out <0600-config-json>
+  ssh-service list [--owner-user-id <id>]
+  ssh-service revoke (--id <id> | --name <name>)
   otc create (--email <email> | --user-id <id>) [--label <text>] [--code-ttl 300] [--session-ttl 3600] --out <file>
   otc list [--user-id <id>]
   otc revoke --id <otcId>
@@ -203,6 +223,64 @@ async function main(): Promise<void> {
         2,
       ),
     );
+    return;
+  }
+
+  const isPasswordResetGroup = group === "password-resets" || group === "password-reset";
+  if (isPasswordResetGroup && action === "create") {
+    const email = flags.email;
+    const userId = flags["user-id"];
+    const outPath = flags.out;
+    if (!email && !userId) {
+      throw new Error("--email or --user-id is required");
+    }
+    if (!outPath) {
+      throw new Error("--out <file> is required to avoid printing password reset URLs to stdout");
+    }
+    let ttlMinutes = 60;
+    if (flags["ttl-minutes"] !== undefined) {
+      ttlMinutes = Number(flags["ttl-minutes"]);
+      if (!Number.isFinite(ttlMinutes) || ttlMinutes <= 0) {
+        throw new Error("--ttl-minutes must be a positive number");
+      }
+    }
+    const payload: Record<string, unknown> = { ttlMinutes };
+    if (userId) payload.userId = userId;
+    if (email) payload.email = email;
+    const data = await apiRequest("POST", "/api/admin/password-resets", payload);
+    const resetUrl = typeof data.resetUrl === "string" ? data.resetUrl : "";
+    if (!resetUrl) throw new Error("Server did not return resetUrl");
+    const resolvedOut = resolve(outPath);
+    writeFileSync(resolvedOut, `${resetUrl}\n`, { mode: 0o600 });
+    chmodSync(resolvedOut, 0o600);
+    console.log(
+      JSON.stringify(
+        {
+          resetId: data.resetId,
+          userId: data.userId,
+          email: data.email,
+          ttlMinutes: data.ttlMinutes,
+          expiresAt: data.expiresAt,
+          writtenTo: resolvedOut,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  if (isPasswordResetGroup && action === "list") {
+    const qs = flags["user-id"] ? `?userId=${encodeURIComponent(flags["user-id"])}` : "";
+    const data = await apiRequest("GET", `/api/admin/password-resets${qs}`);
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+
+  if (isPasswordResetGroup && action === "revoke") {
+    if (!flags.id) throw new Error("--id <resetId> is required");
+    const data = await apiRequest("POST", "/api/admin/password-resets/revoke", { resetId: flags.id });
+    console.log(JSON.stringify(data, null, 2));
     return;
   }
 
@@ -307,6 +385,141 @@ async function main(): Promise<void> {
           validBefore: data.validBefore,
           expiresAt: data.expiresAt,
           writtenTo: resolve(outPath),
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  if (group === "ssh-service" && action === "list") {
+    const qs = flags["owner-user-id"]
+      ? `?ownerUserId=${encodeURIComponent(flags["owner-user-id"])}`
+      : "";
+    const data = await apiRequest("GET", `/api/admin/ssh/service-principals${qs}`);
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+
+  if (group === "ssh-service" && action === "revoke") {
+    if (!flags.id && !flags.name) {
+      throw new Error("--id or --name is required");
+    }
+    const payload: Record<string, unknown> = {};
+    if (flags.id) payload.id = flags.id;
+    if (flags.name) payload.name = flags.name;
+    const data = await apiRequest("POST", "/api/admin/ssh/service-principals/revoke", payload);
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+
+  if (group === "ssh-service" && action === "create") {
+    const name = flags.name;
+    const email = flags.email;
+    const userId = flags["user-id"];
+    const principalsRaw = flags.principals;
+    const outPath = flags.out;
+    if (!name || (!email && !userId) || !principalsRaw || !outPath) {
+      throw new Error(
+        "--name, (--email or --user-id), --principals, and --out are required",
+      );
+    }
+    const authType = flags["auth-type"] ?? "private_key_jwt";
+    if (authType !== "private_key_jwt" && authType !== "bearer_token") {
+      throw new Error("--auth-type must be private_key_jwt or bearer_token");
+    }
+    const allowedPrincipals = principalsRaw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (allowedPrincipals.length === 0) {
+      throw new Error("--principals must contain at least one principal");
+    }
+    const maxTtlSeconds = flags["max-ttl"] ? Number(flags["max-ttl"]) : 900;
+    const allowedCallerCidrs = flags["caller-cidrs"]
+      ? flags["caller-cidrs"].split(",").map((s) => s.trim()).filter(Boolean)
+      : [];
+
+    const payload: Record<string, unknown> = {
+      name,
+      authType,
+      allowedPrincipals,
+      maxTtlSeconds,
+      allowedCallerCidrs,
+      allowPty: flags["allow-pty"] === "true",
+      allowPortForwarding: flags["allow-port-forwarding"] === "true",
+      allowAgentForwarding: flags["allow-agent-forwarding"] === "true",
+      allowUserRc: flags["allow-user-rc"] === "true",
+    };
+    if (email) payload.email = email;
+    if (userId) payload.userId = userId;
+    if (flags["source-address"]) payload.certSourceAddress = flags["source-address"];
+
+    let privateJwk: (JsonWebKey & { kid?: string }) | undefined;
+    if (authType === "private_key_jwt") {
+      const kp = await crypto.subtle.generateKey(
+        { name: "ECDSA", namedCurve: "P-256" },
+        true,
+        ["sign", "verify"],
+      );
+      const exportedPriv = await crypto.subtle.exportKey("jwk", kp.privateKey);
+      const exportedPub = await crypto.subtle.exportKey("jwk", kp.publicKey);
+      const kid = `${name}-${Math.floor(Date.now() / 1000)}`;
+      privateJwk = { ...exportedPriv, kid, alg: "ES256", use: "sig" };
+      payload.publicJwk = {
+        kty: exportedPub.kty,
+        crv: exportedPub.crv,
+        x: exportedPub.x,
+        y: exportedPub.y,
+        kid,
+        alg: "ES256",
+        use: "sig",
+      };
+    }
+
+    const data = await apiRequest("POST", "/api/admin/ssh/service-principals", payload);
+    const sp = (data.servicePrincipal ?? {}) as Record<string, unknown>;
+    const servicePrincipalId = typeof sp.id === "string" ? sp.id : "";
+    if (!servicePrincipalId) {
+      throw new Error("Server did not return servicePrincipal.id");
+    }
+
+    const resolvedOut = resolve(outPath);
+    const outDir = dirname(resolvedOut);
+    if (!existsSync(outDir)) {
+      mkdirSync(outDir, { recursive: true, mode: 0o700 });
+    }
+    const configPayload: Record<string, unknown> = {
+      servicePrincipalId,
+      name,
+      idpBaseUrl: DEFAULT_BASE_URL.replace(/\/+$/g, ""),
+      authType,
+      defaultPrincipals: allowedPrincipals,
+      defaultTtlSeconds: Math.min(600, maxTtlSeconds),
+    };
+    if (privateJwk) {
+      configPayload.privateJwk = privateJwk;
+    } else if (typeof data.bearerToken === "string") {
+      configPayload.bearerToken = data.bearerToken;
+    } else {
+      throw new Error("Server did not return bearerToken for bearer_token service principal");
+    }
+
+    writeFileSync(resolvedOut, `${JSON.stringify(configPayload, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(resolvedOut, 0o600);
+    console.log(
+      JSON.stringify(
+        {
+          id: servicePrincipalId,
+          name,
+          authType,
+          ownerEmail: sp.ownerEmail,
+          allowedPrincipals: sp.allowedPrincipals,
+          maxTtlSeconds: sp.maxTtlSeconds,
+          allowedCallerCidrs: sp.allowedCallerCidrs,
+          certSourceAddress: sp.certSourceAddress,
+          writtenTo: resolvedOut,
         },
         null,
         2,

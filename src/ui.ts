@@ -173,6 +173,15 @@ export interface LogoutPageProps {
   accessLogoutUrl?: string;
 }
 
+export interface ResetPasswordPageProps {
+  userEmail: string;
+  displayName: string;
+  csrfToken: string;
+  rpId: string;
+  expiresAt?: number;
+  error?: string;
+}
+
 const BRAND_MARK_SVG =
   `<svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28" aria-hidden="true">` +
   `<rect width="28" height="28" rx="8" fill="currentColor" fill-opacity="0.12"/>` +
@@ -1463,6 +1472,67 @@ export function renderLogoutPage(props: LogoutPageProps): string {
       "data-page": "logout",
       "data-csrf": props.csrfToken,
       "data-access-logout-url": props.accessLogoutUrl,
+    },
+    content,
+  });
+}
+
+export function renderResetPasswordPage(props: ResetPasswordPageProps): string {
+  const errorBanner = props.error
+    ? `<div class="alert alert-error" role="alert" id="global-alert">${escapeHtml(props.error)}</div>`
+    : `<div class="alert alert-error hidden" role="alert" id="global-alert"></div>`;
+
+  const expiresHtml = props.expiresAt
+    ? `<div class="cred-dates"><span>Link expires: ${escapeHtml(formatEpochIso(props.expiresAt))}</span></div>`
+    : "";
+
+  const content =
+    `<main class="auth-center">` +
+    `<section class="card auth-card" aria-labelledby="reset-password-heading">` +
+    `<header class="brand-header">` +
+    `<div class="brand-row">${BRAND_MARK_SVG}<span class="brand-name">j7n Zero-Trust SSO</span></div>` +
+    `<h1 id="reset-password-heading" class="card-title">Reset your password</h1>` +
+    `<p class="card-subtitle">Choose a new password for your account. All previous sessions will be signed out.</p>` +
+    `</header>` +
+    `<div class="home-user-card">` +
+    `<div class="user-display-name">${escapeHtml(props.displayName)}</div>` +
+    `<div class="user-email">${escapeHtml(props.userEmail)}</div>` +
+    expiresHtml +
+    `</div>` +
+    errorBanner +
+    `<div class="alert alert-success hidden" role="status" id="flash-alert"></div>` +
+    `<section id="reset-success-panel" class="device-decision-box alert-success hidden" role="status">` +
+    `<h2 class="section-title">Password updated</h2>` +
+    `<p class="panel-hint">Your password has been changed and all previous sessions have been signed out. Sign in with your new password and MFA factor to continue.</p>` +
+    `<a class="btn btn-primary btn-block" href="/login">Continue to Sign in</a>` +
+    `</section>` +
+    `<div id="reset-form-section">` +
+    `<form id="form-reset-password" class="stack-sm" novalidate>` +
+    `<input type="hidden" name="username" value="${escapeHtml(props.userEmail)}" autocomplete="username">` +
+    `<div class="field">` +
+    `<label class="field-label" for="reset-new-password">New password</label>` +
+    `<input id="reset-new-password" class="input" type="password" name="newPassword" autocomplete="new-password" minlength="12" maxlength="1024" placeholder="At least 12 characters" required>` +
+    `</div>` +
+    `<div class="field">` +
+    `<label class="field-label" for="reset-confirm-password">Confirm new password</label>` +
+    `<input id="reset-confirm-password" class="input" type="password" name="confirmPassword" autocomplete="new-password" minlength="12" maxlength="1024" placeholder="Repeat new password" required>` +
+    `</div>` +
+    `<button type="submit" id="btn-reset-password" class="btn btn-primary btn-block">Reset password</button>` +
+    `</form>` +
+    `</div>` +
+    `<footer class="card-footer">` +
+    `<span class="footer-meta">RP: ${escapeHtml(props.rpId)}</span>` +
+    `<a class="footer-link" href="/login">Back to Sign in</a>` +
+    `</footer>` +
+    `</section>` +
+    `</main>`;
+
+  return renderDocument({
+    title: "Reset password · j7n Zero-Trust SSO",
+    rootAttrs: {
+      "data-page": "reset-password",
+      "data-csrf": props.csrfToken,
+      "data-rp-id": props.rpId,
     },
     content,
   });
@@ -4179,6 +4249,45 @@ export const AUTH_CLIENT_JS = `(() => {
     }
   }
 
+  function initResetPasswordPage() {
+    const form = document.getElementById("form-reset-password");
+    const newInput = document.getElementById("reset-new-password");
+    const confirmInput = document.getElementById("reset-confirm-password");
+    const submitBtn = document.getElementById("btn-reset-password");
+    const formSection = document.getElementById("reset-form-section");
+    const successPanel = document.getElementById("reset-success-panel");
+    if (!form) return;
+
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      clearAlerts();
+      const newPassword = newInput ? newInput.value : "";
+      const confirmPassword = confirmInput ? confirmInput.value : "";
+      if (newPassword.length < 12 || newPassword.length > 1024) {
+        showError("Password must be between 12 and 1024 characters.");
+        if (newInput) newInput.focus();
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        showError("New passwords do not match.");
+        if (confirmInput) confirmInput.focus();
+        return;
+      }
+      setBusy(submitBtn, true, "Resetting password...");
+      try {
+        await apiPost("/api/auth/password-reset", { newPassword });
+        if (newInput) newInput.value = "";
+        if (confirmInput) confirmInput.value = "";
+        if (formSection) formSection.classList.add("hidden");
+        if (successPanel) successPanel.classList.remove("hidden");
+        showSuccess("Password updated. All previous sessions have been signed out.");
+      } catch (err) {
+        setBusy(submitBtn, false);
+        showError(err && err.message ? err.message : "Could not reset password.");
+      }
+    });
+  }
+
   bindLogoutButton();
   if (page === "login") {
     initLoginPage();
@@ -4190,6 +4299,8 @@ export const AUTH_CLIENT_JS = `(() => {
     initSshApprovePage();
   } else if (page === "ssh-link") {
     initSshLinkPage();
+  } else if (page === "reset-password") {
+    initResetPasswordPage();
   }
 })();
 `;

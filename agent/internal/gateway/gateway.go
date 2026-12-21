@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -15,6 +16,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -32,6 +34,7 @@ const (
 	DefaultUpstreamAddr      = "127.0.0.1:22"
 	DefaultIdpBaseURL        = "https://auth.example.org"
 	DefaultAllowedUsers      = "root,ubuntu"
+	DefaultPrincipalsDir     = "/etc/ssh/auth_principals"
 	DefaultHostKeyPaths      = "/etc/ssh/ssh_host_ed25519_key,/etc/ssh/ssh_host_ecdsa_key,/etc/ssh/ssh_host_rsa_key"
 	DefaultMaxConcurrentAuth = 32
 	DefaultMaxConnections    = 256
@@ -54,6 +57,9 @@ type Config struct {
 	AgentToken        string
 	AllowedUsers      []string
 	HostKeyPaths      []string
+	CAPubKeyPath      string
+	PrincipalsDir     string
+	AgentID           string
 	MaxConcurrentAuth int
 	MaxConnections    int
 	PerPrefixPerMin   int
@@ -69,6 +75,7 @@ type Gateway struct {
 	allowAllUsers bool
 	hostSigners   []ssh.Signer
 	hostPubBlobs  [][]byte
+	caPubKey      ssh.PublicKey
 	httpClient    *http.Client
 	logger        *log.Logger
 	authSem       chan struct{}
@@ -192,6 +199,9 @@ func New(cfg Config) (*Gateway, error) {
 	if len(cfg.HostKeyPaths) == 0 {
 		cfg.HostKeyPaths = strings.Split(DefaultHostKeyPaths, ",")
 	}
+	if strings.TrimSpace(cfg.PrincipalsDir) == "" {
+		cfg.PrincipalsDir = DefaultPrincipalsDir
+	}
 	if cfg.MaxConcurrentAuth <= 0 {
 		cfg.MaxConcurrentAuth = DefaultMaxConcurrentAuth
 	}
@@ -261,6 +271,19 @@ func New(cfg Config) (*Gateway, error) {
 		return nil, errors.New("failed to load any SSH host keys")
 	}
 
+	var caPubKey ssh.PublicKey
+	if caPath := strings.TrimSpace(cfg.CAPubKeyPath); caPath != "" {
+		rawCA, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read CA public key %s: %w", caPath, err)
+		}
+		parsedCA, _, _, _, err := ssh.ParseAuthorizedKey(rawCA)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse CA public key %s: %w", caPath, err)
+		}
+		caPubKey = parsedCA
+	}
+
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
 		httpClient = linking.NewHardenedHTTPClient(30*time.Second, 32, 16)
@@ -271,8 +294,9 @@ func New(cfg Config) (*Gateway, error) {
 		allowedUsers:  allowed,
 		allowAllUsers: allowAllUsers,
 		hostSigners:   signers,
-		hostPubBlobs: pubBlobs,
-		httpClient:   httpClient,
+		hostPubBlobs:  pubBlobs,
+		caPubKey:      caPubKey,
+		httpClient:    httpClient,
 		logger:       logger,
 		authSem:      make(chan struct{}, cfg.MaxConcurrentAuth),
 		connSem:      make(chan struct{}, cfg.MaxConnections),
@@ -495,27 +519,274 @@ type ptyGateState struct {
 	tailFlushed     chan struct{}
 }
 
+type certExchangeReq struct {
+	RouterName        string `json:"routerName"`
+	TargetUser        string `json:"targetUser"`
+	ClientIP          string `json:"clientIp"`
+	ClientVersion     string `json:"clientVersion"`
+	ClientCertificate string `json:"clientCertificate"`
+	PublicKey         string `json:"publicKey"`
+}
+
+type certExchangeResp struct {
+	Certificate  string   `json:"certificate"`
+	Serial       uint64   `json:"serial"`
+	ParentSerial uint64   `json:"parentSerial"`
+	KeyID        string   `json:"keyId"`
+	Principals   []string `json:"principals"`
+	Error        string   `json:"error"`
+}
+
+type certExchangeResult struct {
+	certSigner     ssh.Signer
+	priv           ed25519.PrivateKey
+	parentSerial   uint64
+	upstreamSerial uint64
+	keyID          string
+}
+
+func (g *Gateway) loadAuthorizedPrincipals(targetUser string) []string {
+	if !validUsernameRe.MatchString(targetUser) {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	if g.cfg.PrincipalsDir != "" {
+		f, err := os.Open(filepath.Join(g.cfg.PrincipalsDir, targetUser))
+		if err == nil {
+			scanner := bufio.NewScanner(f)
+			for scanner.Scan() {
+				line := strings.TrimSpace(scanner.Text())
+				if line == "" || strings.HasPrefix(line, "#") {
+					continue
+				}
+				add(line)
+			}
+			_ = f.Close()
+		}
+	}
+	if g.cfg.AgentID != "" {
+		if scoped, err := linking.FormatScopedPrincipal(g.cfg.AgentID, targetUser); err == nil {
+			add(scoped)
+		}
+	}
+	return out
+}
+
+func (g *Gateway) isLinkedAgent() bool {
+	return strings.TrimSpace(g.cfg.AgentID) != "" || strings.HasPrefix(g.cfg.AgentToken, "bha_")
+}
+
+func (g *Gateway) verifyClientCertPreAuth(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+	if _, err := g.checkAllowedUser(conn); err != nil {
+		return nil, err
+	}
+	cert, ok := key.(*ssh.Certificate)
+	if !ok || cert.CertType != ssh.UserCert {
+		return nil, errors.New("ssh user certificate required")
+	}
+	if len(cert.ValidPrincipals) == 0 {
+		return nil, errors.New("certificate missing valid principals")
+	}
+	for optKey := range cert.CriticalOptions {
+		if optKey != "source-address" {
+			return nil, fmt.Errorf("unsupported critical option %q", optKey)
+		}
+	}
+	checker := &ssh.CertChecker{
+		IsUserAuthority: func(auth ssh.PublicKey) bool {
+			return bytes.Equal(auth.Marshal(), g.caPubKey.Marshal())
+		},
+	}
+	if g.isLinkedAgent() {
+		// Linked agents isolate local sshd with bh-agent.<id>.<user> principals,
+		// which clients never carry directly. Verify CA signature, validity, and
+		// critical options locally, then let cert-exchange enforce ownership/group
+		// policy and mint the isolated localhost upstream certificate.
+		if err := checker.CheckCert(cert.ValidPrincipals[0], cert); err != nil {
+			return nil, err
+		}
+		return &ssh.Permissions{
+			CriticalOptions: cert.CriticalOptions,
+			Extensions: map[string]string{
+				"auth_mode":   "cert",
+				"cert_serial": fmt.Sprintf("%d", cert.Serial),
+				"cert_key_id": cert.KeyId,
+			},
+		}, nil
+	}
+	allowedPrincipals := g.loadAuthorizedPrincipals(conn.User())
+	if len(allowedPrincipals) == 0 {
+		return nil, fmt.Errorf("no authorized principals for %q", conn.User())
+	}
+	allowedSet := make(map[string]struct{}, len(allowedPrincipals))
+	for _, p := range allowedPrincipals {
+		allowedSet[p] = struct{}{}
+	}
+	matchedPrincipal := ""
+	for _, p := range cert.ValidPrincipals {
+		if _, ok := allowedSet[p]; ok {
+			matchedPrincipal = p
+			break
+		}
+	}
+	if matchedPrincipal == "" {
+		return nil, fmt.Errorf("certificate principals not authorized for %q", conn.User())
+	}
+	if err := checker.CheckCert(matchedPrincipal, cert); err != nil {
+		return nil, err
+	}
+	return &ssh.Permissions{
+		CriticalOptions: cert.CriticalOptions,
+		Extensions: map[string]string{
+			"auth_mode":   "cert",
+			"cert_serial": fmt.Sprintf("%d", cert.Serial),
+			"cert_key_id": cert.KeyId,
+		},
+	}, nil
+}
+
+func (g *Gateway) exchangeClientCert(parentCtx context.Context, conn ssh.ConnMetadata, cert *ssh.Certificate) (*certExchangeResult, error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, errors.New("internal error preparing upstream certificate")
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		zeroBytes(priv)
+		return nil, errors.New("internal error preparing upstream public key")
+	}
+	ephemeralSigner, err := ssh.NewSignerFromKey(priv)
+	if err != nil {
+		zeroBytes(priv)
+		return nil, errors.New("internal error initializing ephemeral signer")
+	}
+	pubKeyLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+	clientCertLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(cert)))
+	clientIP := extractClientIP(conn.RemoteAddr())
+	clientVersion := strings.TrimSpace(string(conn.ClientVersion()))
+
+	var resp certExchangeResp
+	status, err := g.postJSON(parentCtx, "/api/ssh/agent/cert-exchange", certExchangeReq{
+		RouterName:        g.cfg.RouterName,
+		TargetUser:        conn.User(),
+		ClientIP:          clientIP,
+		ClientVersion:     clientVersion,
+		ClientCertificate: clientCertLine,
+		PublicKey:         pubKeyLine,
+	}, &resp, 10*time.Second)
+	if err != nil || status != http.StatusOK || resp.Certificate == "" {
+		zeroBytes(priv)
+		g.logger.Printf("cert exchange rejected router=%s user=%s ip=%s parent_serial=%d status=%d err=%v msg=%q",
+			g.cfg.RouterName, conn.User(), clientIP, cert.Serial, status, err, linking.SanitizeTerminalText(resp.Error))
+		return nil, errors.New("certificate exchange rejected")
+	}
+
+	upCertPub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(resp.Certificate))
+	if err != nil {
+		zeroBytes(priv)
+		return nil, errors.New("invalid upstream certificate from IdP")
+	}
+	upCert, ok := upCertPub.(*ssh.Certificate)
+	if !ok {
+		zeroBytes(priv)
+		return nil, errors.New("IdP response did not contain an SSH certificate")
+	}
+	certSigner, err := ssh.NewCertSigner(upCert, ephemeralSigner)
+	if err != nil {
+		zeroBytes(priv)
+		return nil, errors.New("failed to initialize upstream certificate signer")
+	}
+	parentSerial := resp.ParentSerial
+	if parentSerial == 0 {
+		parentSerial = cert.Serial
+	}
+	return &certExchangeResult{
+		certSigner:     certSigner,
+		priv:           priv,
+		parentSerial:   parentSerial,
+		upstreamSerial: resp.Serial,
+		keyID:          resp.KeyID,
+	}, nil
+}
+
 func (g *Gateway) handleConn(parentCtx context.Context, rawConn net.Conn) {
 	defer rawConn.Close()
 	_ = rawConn.SetDeadline(time.Now().Add(preAuthDeadline))
 
-	// Outer ssh-userauth only verifies the target account name so GUI clients
-	// (such as Termius) open their monospace terminal immediately. Zero router
-	// access is granted until the captive gatekeeper obtains a valid IdP cert
-	// and successfully authenticates to local sshd.
-	serverCfg := &ssh.ServerConfig{
-		NoClientAuth:         true,
-		NoClientAuthCallback: g.checkAllowedUser,
-		PasswordCallback: func(conn ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
-			return g.checkAllowedUser(conn)
-		},
-		PublicKeyCallback: func(conn ssh.ConnMetadata, _ ssh.PublicKey) (*ssh.Permissions, error) {
-			return g.checkAllowedUser(conn)
-		},
-		KeyboardInteractiveCallback: func(conn ssh.ConnMetadata, _ ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
-			return g.checkAllowedUser(conn)
-		},
-		MaxAuthTries: 6,
+	var certRes *certExchangeResult
+	defer func() {
+		if certRes != nil {
+			zeroBytes(certRes.priv)
+		}
+	}()
+
+	var serverCfg *ssh.ServerConfig
+	if g.caPubKey != nil {
+		// Dual-mode: valid CA-signed user certificates authenticate silently via
+		// IdP cert-exchange, while uncertified clients fall through immediately
+		// to the captive QR/URL gatekeeper (zero Challenge() prompts).
+		serverCfg = &ssh.ServerConfig{
+			NoClientAuth: false,
+			MaxAuthTries: 32,
+			PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+				return g.verifyClientCertPreAuth(conn, key)
+			},
+			VerifiedPublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey, perms *ssh.Permissions, _ string) (*ssh.Permissions, error) {
+				cert, ok := key.(*ssh.Certificate)
+				if !ok {
+					return nil, errors.New("ssh user certificate required")
+				}
+				ex, err := g.exchangeClientCert(parentCtx, conn, cert)
+				if err != nil {
+					return nil, err
+				}
+				certRes = ex
+				return perms, nil
+			},
+			PasswordCallback: func(conn ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+				if _, err := g.checkAllowedUser(conn); err != nil {
+					return nil, err
+				}
+				return &ssh.Permissions{Extensions: map[string]string{"auth_mode": "captive"}}, nil
+			},
+			KeyboardInteractiveCallback: func(conn ssh.ConnMetadata, _ ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+				if _, err := g.checkAllowedUser(conn); err != nil {
+					return nil, err
+				}
+				return &ssh.Permissions{Extensions: map[string]string{"auth_mode": "captive"}}, nil
+			},
+		}
+	} else {
+		// Outer ssh-userauth only verifies the target account name so GUI clients
+		// (such as Termius) open their monospace terminal immediately. Zero router
+		// access is granted until the captive gatekeeper obtains a valid IdP cert
+		// and successfully authenticates to local sshd.
+		serverCfg = &ssh.ServerConfig{
+			NoClientAuth:         true,
+			NoClientAuthCallback: g.checkAllowedUser,
+			PasswordCallback: func(conn ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+				return g.checkAllowedUser(conn)
+			},
+			PublicKeyCallback: func(conn ssh.ConnMetadata, _ ssh.PublicKey) (*ssh.Permissions, error) {
+				return g.checkAllowedUser(conn)
+			},
+			KeyboardInteractiveCallback: func(conn ssh.ConnMetadata, _ ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+				return g.checkAllowedUser(conn)
+			},
+			MaxAuthTries: 6,
+		}
 	}
 	for _, signer := range g.hostSigners {
 		serverCfg.AddHostKey(signer)
@@ -526,6 +797,11 @@ func (g *Gateway) handleConn(parentCtx context.Context, rawConn net.Conn) {
 		return
 	}
 	defer downConn.Close()
+
+	if downConn.Permissions != nil && downConn.Permissions.Extensions["auth_mode"] == "cert" && certRes != nil {
+		g.handleCertifiedSession(rawConn, downConn, downChans, downReqs, certRes)
+		return
+	}
 
 	downDone := make(chan struct{})
 	go func() {
@@ -575,6 +851,95 @@ func (g *Gateway) handleConn(parentCtx context.Context, rawConn net.Conn) {
 	}()
 
 	g.handleCaptiveSession(parentCtx, rawConn, downConn, downDone, primaryNC, gateReady, finishGate, state)
+}
+
+func (g *Gateway) handleCertifiedSession(
+	rawConn net.Conn,
+	downConn ssh.Conn,
+	downChans <-chan ssh.NewChannel,
+	downReqs <-chan *ssh.Request,
+	certRes *certExchangeResult,
+) {
+	defer zeroBytes(certRes.priv)
+	targetUser := downConn.User()
+	clientIP := extractClientIP(downConn.RemoteAddr())
+
+	upRaw, err := net.DialTimeout("tcp", g.cfg.UpstreamAddr, 10*time.Second)
+	if err != nil {
+		g.logger.Printf("cert session upstream dial failed router=%s user=%s err=%v", g.cfg.RouterName, targetUser, err)
+		return
+	}
+	if upTCP, ok := upRaw.(*net.TCPConn); ok {
+		_ = upTCP.SetKeepAlive(true)
+		_ = upTCP.SetKeepAlivePeriod(30 * time.Second)
+	}
+
+	upCfg := &ssh.ClientConfig{
+		User:            targetUser,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(certRes.certSigner)},
+		HostKeyCallback: g.upstreamHostKeyCallback,
+		ClientVersion:   "SSH-2.0-beyond-home-ssh-agent",
+		Timeout:         10 * time.Second,
+	}
+	upConn, upChans, upReqs, err := ssh.NewClientConn(upRaw, g.cfg.UpstreamAddr, upCfg)
+	zeroBytes(certRes.priv)
+	if err != nil {
+		_ = upRaw.Close()
+		g.logger.Printf("cert session upstream auth failed router=%s user=%s ip=%s parent_serial=%d upstream_serial=%d err=%v",
+			g.cfg.RouterName, targetUser, clientIP, certRes.parentSerial, certRes.upstreamSerial, err)
+		return
+	}
+	defer upConn.Close()
+
+	_ = rawConn.SetDeadline(time.Time{})
+	if downTCP, ok := rawConn.(*net.TCPConn); ok {
+		_ = downTCP.SetKeepAlive(true)
+		_ = downTCP.SetKeepAlivePeriod(30 * time.Second)
+	}
+
+	g.logger.Printf("authenticated_via_cert router=%s user=%s ip=%s parent_serial=%d upstream_serial=%d key_id=%q",
+		g.cfg.RouterName, targetUser, clientIP, certRes.parentSerial, certRes.upstreamSerial, linking.SanitizeTerminalText(certRes.keyID))
+
+	// Transparent bridge: zero banner/notice bytes written to stdout or stderr.
+	go func() {
+		for req := range downReqs {
+			if req.Type == "keepalive@openssh.com" {
+				if req.WantReply {
+					_ = req.Reply(true, nil)
+				}
+				continue
+			}
+			ok, payload, sendErr := upConn.SendRequest(req.Type, req.WantReply, req.Payload)
+			if req.WantReply {
+				if sendErr != nil {
+					_ = req.Reply(false, nil)
+				} else {
+					_ = req.Reply(ok, payload)
+				}
+			}
+		}
+	}()
+	go forwardGlobalRequests(upReqs, downConn, true)
+	go forwardChannels(downChans, upConn)
+	go forwardChannels(upChans, downConn)
+
+	downDone := make(chan struct{})
+	go func() {
+		_ = downConn.Wait()
+		close(downDone)
+	}()
+	upDone := make(chan struct{})
+	go func() {
+		_ = upConn.Wait()
+		close(upDone)
+	}()
+
+	select {
+	case <-downDone:
+	case <-upDone:
+	}
+	_ = downConn.Close()
+	_ = upConn.Close()
 }
 
 func (g *Gateway) handleDownGlobalRequests(reqs <-chan *ssh.Request, gateReady, gateDone <-chan struct{}, state *authState) {

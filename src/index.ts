@@ -1,12 +1,16 @@
 import { Hono, type Context } from "hono";
 import {
+  base64UrlDecode,
   constantTimeEqual,
   decryptSecret,
   encryptSecret,
   generateOneTimeCode,
   generateRecoveryCodes,
   hashPassword,
+  ipMatchesCidrs,
+  isValidCidr,
   isValidNormalizedOneTimeCode,
+  normalizeClientAssertionPublicJwk,
   normalizeOneTimeCode,
   normalizeRecoveryCode,
   parseCookies,
@@ -14,19 +18,26 @@ import {
   randomToken,
   safeInternalRedirect,
   serializeCookie,
+  sha256Base64Url,
   sha256Hex,
+  verifyJwtClientAssertion,
   verifyPassword,
+  type ClientAssertionJwk,
 } from "./crypto.ts";
 import {
   allocateSshCertAuditRow,
   assignUserToGroup,
   consumeOneTimeCode,
+  consumePasswordResetToken,
   consumeRecoveryCode,
   countUnusedRecoveryCodes,
   createOneTimeCode,
+  createPasswordResetToken,
   createSession,
   createSshAgent,
+  createSshServicePrincipal,
   decideDeviceCode,
+  deleteAllUserSessions,
   deleteOtherUserSessions,
   deleteSessionByHash,
   deleteSshAgentHard,
@@ -36,16 +47,21 @@ import {
   ensureGroup,
   findActiveSession,
   findActiveSshAgentByTokenHash,
+  findActiveSshServicePrincipalByTokenHash,
   findCredentialById,
   findDeviceCodeByUserHash,
   findOidcClient,
   findOneTimeCodeByHash,
   findSshAgentDetailById,
   findSshCertBySerial,
+  findSshServicePrincipalById,
+  findSshServicePrincipalByName,
   findUserById,
   findUserByIdentifier,
   findValidInviteToken,
+  findValidPasswordResetToken,
   getChallengeCoordinator,
+  getCodeCoordinator,
   getIpCoordinator,
   getSshLinkCoordinator,
   getSshSessionCoordinator,
@@ -56,8 +72,10 @@ import {
   listActiveUserSessions,
   listGroupSharedSshAgentsForUser,
   listOneTimeCodesAdmin,
+  listPasswordResetTokensAdmin,
   listRevokedSshSerials,
   listSshCertAudits,
+  listSshServicePrincipals,
   listUserCredentials,
   listUserOneTimeCodes,
   listUserOwnedSshAgents,
@@ -66,10 +84,15 @@ import {
   parseAllowedUsersCsv,
   parseJsonStringArray,
   replaceRecoveryCodes,
+  revokeAllPendingPasswordResetTokens,
   revokeOneTimeCode,
+  revokeOtherPasswordResetTokens,
+  revokePasswordResetTokenById,
   revokeSshCertBySerial,
+  revokeSshServicePrincipal,
   revokeUserSshAgent,
   touchSshAgentLastSeen,
+  touchSshServicePrincipalLastUsed,
   updateSshCertKeyId,
   updateTotpLastStepIfGreater,
   updateUserSshAgent,
@@ -102,8 +125,10 @@ import {
   importEd25519CaKeys,
   isFreshMfaSession,
   normalizeUserCode,
+  parseAndVerifyOpenSshEd25519UserCert,
   parseOpenSshEd25519Pubkey,
   resolveAuthorizedPrincipals,
+  resolveCertExchangePrincipals,
   resolveTargetUserPrincipals,
   signOpenSshEd25519UserCert,
 } from "./ssh-ca.ts";
@@ -124,6 +149,7 @@ import {
   renderLoginPage,
   renderLogoutPage,
   renderQrSvg,
+  renderResetPasswordPage,
   renderSshApprovePage,
   renderSshLinkPage,
   type ActiveSessionSummary,
@@ -136,9 +162,11 @@ import type {
   Env,
   GroupRow,
   OneTimeCodeWithSessionRow,
+  PasswordResetTokenWithUserRow,
   SessionRow,
   SshAgentDetailRow,
   SshAgentRow,
+  SshServicePrincipalDetailRow,
   UserRow,
 } from "./types.ts";
 import {
@@ -154,9 +182,14 @@ export { AuthCoordinator } from "./do-limiter.ts";
 
 const COOKIE_SSO = "__Host-sso_sess";
 const COOKIE_ENROLL = "__Host-enroll_sess";
+const COOKIE_PW_RESET = "__Host-pw_reset";
 const COOKIE_CSRF = "__Host-csrf";
 const SSO_TTL_SECONDS = 86_400;
 const ENROLL_TTL_SECONDS = 3_600;
+const PW_RESET_MIN_TTL_MINUTES = 1;
+const PW_RESET_DEFAULT_TTL_MINUTES = 60;
+const PW_RESET_MAX_TTL_MINUTES = 1440;
+const PW_RESET_COOKIE_MAX_AGE_SECONDS = 3600;
 const CHALLENGE_TTL_MS = 300_000;
 const STEPUP_TTL_MS = 300_000;
 const TOTP_PENDING_TTL_MS = 600_000;
@@ -224,6 +257,44 @@ function clampOtcSessionTtl(raw: unknown): number {
     Math.max(Math.floor(num), OTC_MIN_SESSION_TTL_SECONDS),
     OTC_MAX_SESSION_TTL_SECONDS,
   );
+}
+
+function clampPasswordResetTtlMinutes(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return PW_RESET_DEFAULT_TTL_MINUTES;
+  return Math.min(
+    Math.max(Math.floor(num), PW_RESET_MIN_TTL_MINUTES),
+    PW_RESET_MAX_TTL_MINUTES,
+  );
+}
+
+function toPasswordResetSummaries(rows: PasswordResetTokenWithUserRow[]) {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  return rows.map((row) => {
+    let status: "revoked" | "used" | "expired" | "pending";
+    if (row.revoked_at) {
+      status = "revoked";
+    } else if (row.used_at) {
+      status = "used";
+    } else if (row.expires_at <= nowSeconds) {
+      status = "expired";
+    } else {
+      status = "pending";
+    }
+    return {
+      id: row.id,
+      userId: row.user_id,
+      email: row.user_email,
+      status,
+      createdBy: row.created_by,
+      createdByIp: row.created_by_ip,
+      expiresAt: row.expires_at,
+      usedAt: row.used_at,
+      usedByIp: row.used_by_ip,
+      revokedAt: row.revoked_at,
+      createdAt: row.created_at,
+    };
+  });
 }
 
 function toOtcSummaries(rows: OneTimeCodeWithSessionRow[]): OtcSummary[] {
@@ -479,12 +550,30 @@ async function issueSignedSshCertificate(
     groups: string[];
     amr: string[];
     authTime: number;
-    issuedVia: "device-cli" | "portal" | "admin-api" | "router-agent" | "linked-agent";
+    issuedVia:
+      | "device-cli"
+      | "portal"
+      | "admin-api"
+      | "router-agent"
+      | "linked-agent"
+      | "service-principal"
+      | "agent-cert-exchange";
     publicKey: string;
     requestedPrincipals?: string[];
     agentScopedPrincipals?: string[];
+    explicitPrincipals?: string[];
     agentId?: string;
+    servicePrincipalId?: string | null;
+    serviceName?: string;
+    parentSerial?: number;
+    runLabel?: string;
     ttlSeconds?: number;
+    maxValidBefore?: number;
+    allowPty?: boolean;
+    allowUserRc?: boolean;
+    allowAgentForwarding?: boolean;
+    allowPortForwarding?: boolean;
+    allowX11Forwarding?: boolean;
     enforceFreshMfaForAdmin: boolean;
     routerName?: string;
     sshClientIp?: string;
@@ -509,7 +598,12 @@ async function issueSignedSshCertificate(
 
   let principals: string[];
   let isAdminGrant: boolean;
-  if (opts.agentScopedPrincipals && opts.agentScopedPrincipals.length > 0) {
+  let hasExplicitPrincipals = false;
+  if (opts.explicitPrincipals && opts.explicitPrincipals.length > 0) {
+    principals = opts.explicitPrincipals;
+    isAdminGrant = false;
+    hasExplicitPrincipals = true;
+  } else if (opts.agentScopedPrincipals && opts.agentScopedPrincipals.length > 0) {
     principals = opts.agentScopedPrincipals;
     isAdminGrant = false;
   } else {
@@ -538,7 +632,13 @@ async function issueSignedSshCertificate(
   const ttl = clampSshCertTtl(opts.ttlSeconds);
   const nowSeconds = Math.floor(Date.now() / 1000);
   const validAfter = nowSeconds - 60;
-  const validBefore = nowSeconds + ttl;
+  let validBefore = nowSeconds + ttl;
+  if (opts.maxValidBefore !== undefined) {
+    validBefore = Math.min(validBefore, Math.floor(opts.maxValidBefore));
+    if (validBefore <= nowSeconds) {
+      return { status: 403, body: { error: "Parent SSH certificate has expired." } };
+    }
+  }
   const fingerprint = await computeOpenSshFingerprint(userPubkeyRaw);
 
   const serial = await allocateSshCertAuditRow(c.env.DB, {
@@ -547,6 +647,7 @@ async function issueSignedSshCertificate(
     pubkeyFingerprint: fingerprint,
     amr: opts.amr,
     issuedVia: opts.issuedVia,
+    servicePrincipalId: opts.servicePrincipalId ?? null,
     ipAddress: getClientIp(c),
     validAfter,
     validBefore,
@@ -560,8 +661,18 @@ async function issueSignedSshCertificate(
     routerName: opts.routerName,
     agentId: opts.agentId,
     clientIp: opts.sshClientIp,
+    serviceName: opts.serviceName,
+    parentSerial: opts.parentSerial,
+    runLabel: opts.runLabel,
   });
   await updateSshCertKeyId(c.env.DB, serial, keyId);
+
+  const allowAgentForwarding = hasExplicitPrincipals
+    ? Boolean(opts.allowAgentForwarding)
+    : (opts.allowAgentForwarding ?? isAdminGrant);
+  const allowPortForwarding = hasExplicitPrincipals
+    ? Boolean(opts.allowPortForwarding)
+    : (opts.allowPortForwarding ?? isAdminGrant);
 
   let signed;
   try {
@@ -577,11 +688,14 @@ async function issueSignedSshCertificate(
       keyId,
       principals,
       ttlSeconds: ttl,
+      maxValidBefore: opts.maxValidBefore,
       clockSkewSeconds: 60,
       sourceAddressCidr: opts.sourceAddressCidr,
-      allowAgentForwarding: isAdminGrant,
-      allowPortForwarding: isAdminGrant,
-      allowX11Forwarding: false,
+      allowPty: opts.allowPty ?? true,
+      allowUserRc: opts.allowUserRc ?? true,
+      allowAgentForwarding,
+      allowPortForwarding,
+      allowX11Forwarding: opts.allowX11Forwarding ?? false,
       nowSeconds,
     });
   } catch (err) {
@@ -593,7 +707,12 @@ async function issueSignedSshCertificate(
   await writeAuditLog(c.env.DB, {
     eventType: "ssh.cert_issued",
     userId: opts.user.id,
-    actor: opts.issuedVia === "admin-api" ? "admin-api" : opts.user.email,
+    actor:
+      opts.issuedVia === "admin-api"
+        ? "admin-api"
+        : opts.serviceName
+          ? `svc:${opts.serviceName}`
+          : opts.user.email,
     ipAddress: getClientIp(c),
     metadata: {
       serial,
@@ -601,6 +720,10 @@ async function issueSignedSshCertificate(
       fingerprint,
       issuedVia: opts.issuedVia,
       validBefore: signed.validBefore,
+      ...(opts.servicePrincipalId ? { servicePrincipalId: opts.servicePrincipalId } : {}),
+      ...(opts.serviceName ? { serviceName: opts.serviceName } : {}),
+      ...(opts.parentSerial ? { parentSerial: opts.parentSerial } : {}),
+      ...(opts.runLabel ? { runLabel: opts.runLabel } : {}),
       ...(opts.agentId ? { agentId: opts.agentId } : {}),
       ...(opts.routerName ? { routerName: opts.routerName } : {}),
       ...(opts.sshClientIp ? { sshClientIp: opts.sshClientIp } : {}),
@@ -871,7 +994,9 @@ app.use("*", async (c, next) => {
   await next();
   c.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   c.header("X-Content-Type-Options", "nosniff");
-  c.header("Referrer-Policy", "strict-origin-when-cross-origin");
+  if (!c.res.headers.has("Referrer-Policy")) {
+    c.header("Referrer-Policy", "strict-origin-when-cross-origin");
+  }
 });
 
 // CSRF protection on all state-changing browser auth/account endpoints
@@ -1294,6 +1419,74 @@ app.get("/enroll", async (c) => {
   );
 });
 
+app.get("/reset-password", async (c) => {
+  c.header("Referrer-Policy", "no-referrer");
+  const token = c.req.query("token")?.trim();
+  const nowSeconds = Math.floor(Date.now() / 1000);
+
+  if (token) {
+    const ipLimit = await getIpCoordinator(c.env, getClientIp(c)).checkRateLimit(
+      "pw_reset_token",
+      20,
+      60_000,
+    );
+    if (!ipLimit.allowed) {
+      return errorHtml(c, 429, "Too Many Attempts", "Please wait a moment before trying again.");
+    }
+    const tokenHash = await sha256Hex(token);
+    const resetRow = await findValidPasswordResetToken(c.env.DB, tokenHash, nowSeconds);
+    const user = resetRow ? await findUserById(c.env.DB, resetRow.user_id) : null;
+    if (!resetRow || !user || user.status !== "active") {
+      clearCookie(c, COOKIE_PW_RESET);
+      return errorHtml(
+        c,
+        403,
+        "Invalid Password Reset Link",
+        "This password reset link is invalid, expired, or has already been used.",
+      );
+    }
+    ensureCsrfCookie(c);
+    const maxAge = Math.min(Math.max(1, resetRow.expires_at - nowSeconds), PW_RESET_COOKIE_MAX_AGE_SECONDS);
+    setSessionCookie(c, COOKIE_PW_RESET, token, maxAge);
+    c.header("Cache-Control", "no-store");
+    return c.redirect("/reset-password", 302);
+  }
+
+  const rawToken = parseCookies(c.req.header("cookie"))[COOKIE_PW_RESET];
+  if (!rawToken || rawToken.length < 20) {
+    return errorHtml(
+      c,
+      403,
+      "Password Reset Link Required",
+      "Open a valid single-use password reset link from your administrator.",
+    );
+  }
+  const tokenHash = await sha256Hex(rawToken);
+  const resetRow = await findValidPasswordResetToken(c.env.DB, tokenHash, nowSeconds);
+  const user = resetRow ? await findUserById(c.env.DB, resetRow.user_id) : null;
+  if (!resetRow || !user || user.status !== "active") {
+    clearCookie(c, COOKIE_PW_RESET);
+    return errorHtml(
+      c,
+      403,
+      "Invalid Password Reset Link",
+      "This password reset link is invalid, expired, or has already been used.",
+    );
+  }
+  const csrfToken = ensureCsrfCookie(c);
+  return htmlResponse(
+    c,
+    200,
+    renderResetPasswordPage({
+      userEmail: user.email,
+      displayName: user.display_name,
+      csrfToken,
+      rpId: c.env.RP_ID,
+      expiresAt: resetRow.expires_at,
+    }),
+  );
+});
+
 app.get("/account", async (c) => {
   const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
   if (!ssoSession) {
@@ -1411,6 +1604,7 @@ app.post("/logout", async (c) => {
   }
   clearCookie(c, COOKIE_SSO);
   clearCookie(c, COOKIE_ENROLL);
+  clearCookie(c, COOKIE_PW_RESET);
   if (auditUserId) {
     await writeAuditLog(c.env.DB, {
       eventType: "auth.logout",
@@ -1885,6 +2079,107 @@ app.post("/api/auth/totp/verify", async (c) => {
   return c.json({ ok: true, redirectTo: buildPostAuthRedirect(body?.authorizeQuery, body?.returnTo) });
 });
 
+app.post("/api/auth/password-reset", async (c) => {
+  const ip = getClientIp(c);
+  const ipRl = await getIpCoordinator(c.env, ip).checkRateLimit("pw_reset_submit", 10, 300_000);
+  if (!ipRl.allowed) {
+    return c.json({ error: "Too many password reset attempts. Please wait 5 minutes." }, 429, {
+      "Retry-After": String(ipRl.retryAfterSeconds),
+    });
+  }
+  const cookies = parseCookies(c.req.header("cookie"));
+  const rawToken = cookies[COOKIE_PW_RESET];
+  if (!rawToken || rawToken.length < 20) {
+    clearCookie(c, COOKIE_PW_RESET);
+    return c.json(
+      { error: "Password reset session is missing or expired. Open a valid password reset link." },
+      403,
+    );
+  }
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const tokenHash = await sha256Hex(rawToken);
+  const resetRow = await findValidPasswordResetToken(c.env.DB, tokenHash, nowSeconds);
+  const user = resetRow ? await findUserById(c.env.DB, resetRow.user_id) : null;
+  if (!resetRow || !user || user.status !== "active") {
+    clearCookie(c, COOKIE_PW_RESET);
+    return c.json(
+      { error: "This password reset link is invalid, expired, or has already been used." },
+      403,
+    );
+  }
+  const userRl = await getUserCoordinator(c.env, user.id).checkRateLimit(
+    "pw_reset_user",
+    10,
+    300_000,
+  );
+  if (!userRl.allowed) {
+    return c.json({ error: "Too many password reset attempts. Please wait 5 minutes." }, 429, {
+      "Retry-After": String(userRl.retryAfterSeconds),
+    });
+  }
+
+  const body = await readJsonBody<{ newPassword?: string }>(c);
+  const newPassword = body?.newPassword;
+  if (typeof newPassword !== "string" || newPassword.length > 1024) {
+    return c.json({ error: "Password must be between 12 and 1024 characters." }, 400);
+  }
+  if (newPassword.length < 12) {
+    return c.json({ error: "Password must be at least 12 characters." }, 400);
+  }
+
+  const passwordHash = await hashPassword(newPassword);
+  const consumed = await consumePasswordResetToken(c.env.DB, {
+    id: resetRow.id,
+    ipAddress: ip,
+    nowSeconds,
+  });
+  if (!consumed) {
+    clearCookie(c, COOKIE_PW_RESET);
+    return c.json(
+      { error: "This password reset link is invalid, expired, or has already been used." },
+      403,
+    );
+  }
+
+  await c.env.DB.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+    .bind(passwordHash, new Date().toISOString(), user.id)
+    .run();
+  await revokeOtherPasswordResetTokens(c.env.DB, user.id, resetRow.id);
+
+  let clearSso = false;
+  let clearEnroll = false;
+  if (cookies[COOKIE_SSO]) {
+    const ssoSess = await findActiveSession(c.env.DB, await sha256Hex(cookies[COOKIE_SSO]), "sso", nowSeconds);
+    if (ssoSess?.user_id === user.id) clearSso = true;
+  }
+  if (cookies[COOKIE_ENROLL]) {
+    const enrollSess = await findActiveSession(
+      c.env.DB,
+      await sha256Hex(cookies[COOKIE_ENROLL]),
+      "enroll",
+      nowSeconds,
+    );
+    if (enrollSess?.user_id === user.id) clearEnroll = true;
+  }
+
+  await deleteAllUserSessions(c.env.DB, user.id);
+  await deleteUserAccessTokens(c.env.DB, user.id);
+
+  clearCookie(c, COOKIE_PW_RESET);
+  if (clearSso) clearCookie(c, COOKIE_SSO);
+  if (clearEnroll) clearCookie(c, COOKIE_ENROLL);
+
+  await writeAuditLog(c.env.DB, {
+    eventType: "auth.password_reset_completed",
+    userId: user.id,
+    actor: user.email,
+    ipAddress: ip,
+    metadata: { resetId: resetRow.id },
+  });
+
+  return c.json({ ok: true, redirectTo: "/login" }, 200, { "Cache-Control": "no-store" });
+});
+
 app.post("/api/auth/otc/verify", async (c) => {
   const ip = getClientIp(c);
   const ipRl = await getIpCoordinator(c.env, ip).checkRateLimit("otc_ver_ip", 10, 300_000);
@@ -1988,7 +2283,8 @@ app.post("/api/auth/otc/verify", async (c) => {
       !safeReturn.startsWith("/account") &&
       !safeReturn.startsWith("/enroll") &&
       !safeReturn.startsWith("/device") &&
-      !safeReturn.startsWith("/ssh")
+      !safeReturn.startsWith("/ssh") &&
+      !safeReturn.startsWith("/reset-password")
     ) {
       redirectTo = safeInternalRedirect(safeReturn);
     }
@@ -2027,6 +2323,11 @@ app.post("/api/account/password", async (c) => {
     .run();
   await deleteOtherUserSessions(c.env.DB, ctx.user.id, ctx.session.id);
   await deleteUserAccessTokens(c.env.DB, ctx.user.id);
+  try {
+    await revokeAllPendingPasswordResetTokens(c.env.DB, ctx.user.id);
+  } catch {
+    // Best-effort cleanup if migration 0006 is not applied yet.
+  }
   await writeAuditLog(c.env.DB, {
     eventType: "account.password_updated",
     userId: ctx.user.id,
@@ -2620,6 +2921,90 @@ app.post("/api/admin/invites", async (c) => {
     },
     201,
   );
+});
+
+// Admin password reset endpoints
+app.get("/api/admin/password-resets", async (c) => {
+  const userId = c.req.query("userId")?.trim() || undefined;
+  const limitRaw = c.req.query("limit");
+  const parsedLimit = limitRaw ? Number(limitRaw) : 50;
+  const limit = Number.isFinite(parsedLimit) ? Math.floor(parsedLimit) : 50;
+  const rows = await listPasswordResetTokensAdmin(c.env.DB, { userId, limit });
+  return c.json({ passwordResets: toPasswordResetSummaries(rows) });
+});
+
+app.post("/api/admin/password-resets", async (c) => {
+  const body = await readJsonBody<{
+    userId?: string;
+    email?: string;
+    ttlMinutes?: number;
+  }>(c);
+  let user: UserRow | null = null;
+  if (body?.userId) {
+    user = await findUserById(c.env.DB, body.userId);
+  } else if (body?.email) {
+    user = await findUserByIdentifier(c.env.DB, body.email);
+  }
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Active user not found." }, 404);
+  }
+  const ttlMinutes = clampPasswordResetTtlMinutes(body?.ttlMinutes);
+  const rawToken = randomToken(32);
+  const tokenHash = await sha256Hex(rawToken);
+  const expiresAt = Math.floor(Date.now() / 1000) + ttlMinutes * 60;
+  const created = await createPasswordResetToken(c.env.DB, {
+    tokenHash,
+    userId: user.id,
+    createdBy: "admin-api",
+    createdByIp: getClientIp(c),
+    expiresAt,
+  });
+  const issuer = getExpectedOrigin(c.env);
+  await writeAuditLog(c.env.DB, {
+    eventType: "admin.password_reset_created",
+    userId: user.id,
+    actor: "admin-api",
+    ipAddress: getClientIp(c),
+    metadata: { resetId: created.id, ttlMinutes, expiresAt },
+  });
+  return c.json(
+    {
+      resetId: created.id,
+      userId: user.id,
+      email: user.email,
+      resetUrl: `${issuer}/reset-password?token=${encodeURIComponent(rawToken)}`,
+      ttlMinutes,
+      expiresAt,
+    },
+    201,
+    { "Cache-Control": "no-store" },
+  );
+});
+
+app.post("/api/admin/password-resets/revoke", async (c) => {
+  const body = await readJsonBody<{ resetId?: string }>(c);
+  const resetId = body?.resetId?.trim() ?? "";
+  if (!resetId) {
+    return c.json({ error: "resetId is required." }, 400);
+  }
+  const result = await revokePasswordResetTokenById(c.env.DB, resetId);
+  if (result.status === "not_found") {
+    return c.json({ error: "Password reset token not found." }, 404);
+  }
+  if (result.status === "already_used") {
+    return c.json({ error: "Password reset token has already been used." }, 409);
+  }
+  if (result.status === "already_revoked") {
+    return c.json({ ok: true, resetId, alreadyRevoked: true, revokedAt: result.revokedAt });
+  }
+  await writeAuditLog(c.env.DB, {
+    eventType: "admin.password_reset_revoked",
+    userId: result.row?.user_id ?? null,
+    actor: "admin-api",
+    ipAddress: getClientIp(c),
+    metadata: { resetId },
+  });
+  return c.json({ ok: true, resetId, revokedAt: result.revokedAt });
 });
 
 app.get("/api/admin/clients", async (c) => {
@@ -3679,6 +4064,389 @@ async function handleSshWebDecision(c: AppContext, decision: "approved" | "denie
 app.post("/api/ssh/web/approve", (c) => handleSshWebDecision(c, "approved"));
 app.post("/api/ssh/web/deny", (c) => handleSshWebDecision(c, "denied"));
 
+const SERVICE_PRINCIPAL_NAME_RE = /^[a-zA-Z0-9._-]{3,64}$/;
+const SERVICE_PRINCIPAL_ENTRY_RE = /^[a-zA-Z0-9._-]{1,96}$/;
+const RUN_LABEL_RE = /^[a-zA-Z0-9._:-]{1,64}$/;
+
+function toServicePrincipalSummary(row: SshServicePrincipalDetailRow) {
+  return {
+    id: row.id,
+    name: row.name,
+    ownerUserId: row.owner_user_id,
+    ownerEmail: row.owner_email,
+    ownerDisplayName: row.owner_display_name,
+    authType: row.auth_type,
+    tokenPrefix: row.token_prefix,
+    allowedPrincipals: parseJsonStringArray(row.allowed_principals_json),
+    maxTtlSeconds: row.max_ttl_seconds,
+    allowedCallerCidrs: parseJsonStringArray(row.allowed_caller_cidrs_json),
+    certSourceAddress: row.cert_source_address,
+    allowPty: row.allow_pty === 1,
+    allowPortForwarding: row.allow_port_forwarding === 1,
+    allowAgentForwarding: row.allow_agent_forwarding === 1,
+    allowUserRc: row.allow_user_rc === 1,
+    lastUsedAt: row.last_used_at,
+    lastUsedIp: row.last_used_ip,
+    revokedAt: row.revoked_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function decodeUnverifiedJwtIssuer(token: string): string | null {
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const raw = new TextDecoder().decode(base64UrlDecode(parts[1]));
+    const parsed = JSON.parse(raw) as { iss?: unknown };
+    return typeof parsed.iss === "string" && parsed.iss.trim() ? parsed.iss.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+app.post("/api/ssh/service/sign", async (c) => {
+  const callerIp = getClientIp(c);
+  const ipRl = await getIpCoordinator(c.env, callerIp).checkRateLimit(
+    "ssh_service_sign_ip",
+    60,
+    600_000,
+  );
+  if (!ipRl.allowed) {
+    return c.json({ error: "Rate limit exceeded." }, 429, {
+      "Retry-After": String(ipRl.retryAfterSeconds),
+    });
+  }
+
+  const body = await readJsonBody<{
+    clientAssertion?: string;
+    publicKey?: string;
+    principals?: string[] | string;
+    ttlSeconds?: number;
+    runLabel?: string;
+  }>(c);
+  if (!body?.publicKey || typeof body.publicKey !== "string") {
+    return c.json({ error: "publicKey is required." }, 400);
+  }
+  const trimmedPubKey = body.publicKey.trim();
+
+  const authHeader = c.req.header("authorization") ?? "";
+  const bearerMatch = /^Bearer\s+(\S+)\s*$/i.exec(authHeader);
+
+  let sp: SshServicePrincipalDetailRow | null = null;
+  let jwtAssertion = "";
+  if (body.clientAssertion && typeof body.clientAssertion === "string") {
+    jwtAssertion = body.clientAssertion.trim();
+    const issuerId = decodeUnverifiedJwtIssuer(jwtAssertion);
+    if (!issuerId) {
+      return c.json({ error: "Invalid client assertion." }, 401);
+    }
+    const found = await findSshServicePrincipalById(c.env.DB, issuerId);
+    if (!found || found.auth_type !== "private_key_jwt") {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    sp = found;
+  } else if (bearerMatch?.[1]) {
+    const tokenHash = await sha256Hex(bearerMatch[1]);
+    sp = await findActiveSshServicePrincipalByTokenHash(c.env.DB, tokenHash);
+  } else {
+    return c.json({ error: "Client assertion or bearer token is required." }, 401);
+  }
+
+  if (!sp || sp.revoked_at || sp.owner_status !== "active") {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+
+  const spRl = await getIpCoordinator(c.env, `svc:${sp.id}`).checkRateLimit(
+    "ssh_service_sign",
+    30,
+    600_000,
+  );
+  if (!spRl.allowed) {
+    return c.json({ error: "Too many certificate signing requests for service principal." }, 429, {
+      "Retry-After": String(spRl.retryAfterSeconds),
+    });
+  }
+
+  const allowedCallerCidrs = parseJsonStringArray(sp.allowed_caller_cidrs_json);
+  if (allowedCallerCidrs.length > 0 && !ipMatchesCidrs(callerIp, allowedCallerCidrs)) {
+    return c.json({ error: "Caller IP address is not authorized for this service principal." }, 403);
+  }
+
+  if (sp.auth_type === "private_key_jwt") {
+    if (!jwtAssertion || !sp.public_jwk_json) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    let pubJwk: ClientAssertionJwk;
+    try {
+      pubJwk = normalizeClientAssertionPublicJwk(JSON.parse(sp.public_jwk_json));
+    } catch {
+      return c.json({ error: "Service principal key configuration is invalid." }, 500);
+    }
+    const expectedAud = `${getExpectedOrigin(c.env)}/api/ssh/service/sign`;
+    const verified = await verifyJwtClientAssertion(jwtAssertion, pubJwk, {
+      issuer: sp.id,
+      subject: sp.id,
+      audience: expectedAud,
+      maxLifetimeSeconds: 120,
+    });
+    if (!verified.valid || !verified.payload) {
+      return c.json({ error: verified.error ?? "Invalid client assertion." }, 401);
+    }
+    const expectedPubHash = await sha256Base64Url(trimmedPubKey);
+    if (
+      typeof verified.payload.pubkey_sha256 !== "string" ||
+      !(await constantTimeEqual(verified.payload.pubkey_sha256, expectedPubHash))
+    ) {
+      return c.json({ error: "Client assertion pubkey_sha256 mismatch." }, 401);
+    }
+    const jti = String(verified.payload.jti);
+    const jtiHash = await sha256Hex(`${sp.id}:${jti}`);
+    const coord = await getCodeCoordinator(c.env, jtiHash);
+    const recorded = await coord.recordUniqueNonce("svc_jwt_jti", jtiHash, 300_000);
+    if (!recorded) {
+      return c.json({ error: "Client assertion jti replay detected." }, 401);
+    }
+  }
+
+  const allowedPrincipals = parseJsonStringArray(sp.allowed_principals_json);
+  if (allowedPrincipals.length === 0) {
+    return c.json({ error: "Service principal has no allowed principals." }, 403);
+  }
+  const requested = parseRequestedPrincipals(body.principals);
+  let principals: string[];
+  if (requested && requested.length > 0) {
+    const allowedSet = new Set(allowedPrincipals);
+    for (const p of requested) {
+      if (!allowedSet.has(p)) {
+        return c.json({ error: `Principal not authorized for service principal: ${p}` }, 403);
+      }
+    }
+    principals = Array.from(new Set(requested));
+  } else {
+    principals = allowedPrincipals;
+  }
+
+  const owner = await findUserById(c.env.DB, sp.owner_user_id);
+  if (!owner || owner.status !== "active") {
+    return c.json({ error: "Service principal owner account is inactive." }, 401);
+  }
+  const rawTtl =
+    typeof body.ttlSeconds === "number" && Number.isFinite(body.ttlSeconds)
+      ? Math.floor(body.ttlSeconds)
+      : Math.min(600, sp.max_ttl_seconds);
+  const clampedTtl = Math.min(Math.max(rawTtl, 60), sp.max_ttl_seconds);
+  const runLabel =
+    typeof body.runLabel === "string" && RUN_LABEL_RE.test(body.runLabel.trim())
+      ? body.runLabel.trim()
+      : undefined;
+
+  const res = await issueSignedSshCertificate(c, {
+    user: owner,
+    groups: [],
+    amr: [sp.auth_type],
+    authTime: Math.floor(Date.now() / 1000),
+    issuedVia: "service-principal",
+    publicKey: trimmedPubKey,
+    explicitPrincipals: principals,
+    servicePrincipalId: sp.id,
+    serviceName: sp.name,
+    runLabel,
+    ttlSeconds: clampedTtl,
+    sourceAddressCidr: sp.cert_source_address ?? undefined,
+    allowPty: sp.allow_pty === 1,
+    allowUserRc: sp.allow_user_rc === 1,
+    allowPortForwarding: sp.allow_port_forwarding === 1,
+    allowAgentForwarding: sp.allow_agent_forwarding === 1,
+    allowX11Forwarding: false,
+    enforceFreshMfaForAdmin: false,
+  });
+
+  if (res.status === 200) {
+    await touchSshServicePrincipalLastUsed(c.env.DB, sp.id, callerIp);
+  }
+  return c.json(res.body, res.status as 200, { "Cache-Control": "no-store" });
+});
+
+app.post("/api/ssh/agent/cert-exchange", async (c) => {
+  const agentAuth = agentAuthByRequest.get(c.req.raw);
+  if (!agentAuth) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const body = await readJsonBody<{
+    routerName?: string;
+    targetUser?: string;
+    clientIp?: string;
+    clientVersion?: string;
+    clientCertificate?: string;
+    publicKey?: string;
+  }>(c);
+
+  const routerName = body?.routerName?.trim() ?? "";
+  const targetUser = body?.targetUser?.trim() ?? "";
+  const clientIp = (body?.clientIp?.trim() ?? "").slice(0, 64);
+  const clientCertificate = body?.clientCertificate?.trim() ?? "";
+  const publicKey = body?.publicKey?.trim() ?? "";
+
+  if (!IDENT_RE.test(routerName)) {
+    return c.json({ error: "Invalid routerName." }, 400);
+  }
+  if (!IDENT_RE.test(targetUser)) {
+    return c.json({ error: "Invalid targetUser." }, 400);
+  }
+  if (!clientIp) {
+    return c.json({ error: "clientIp is required." }, 400);
+  }
+  if (!clientCertificate || !publicKey) {
+    return c.json({ error: "clientCertificate and publicKey are required." }, 400);
+  }
+
+  let effectiveRouterName = routerName;
+  const rlKey = agentAuth.mode === "linked" ? `agent:${agentAuth.agent.id}` : `router:${routerName}`;
+  if (agentAuth.mode === "linked") {
+    effectiveRouterName = IDENT_RE.test(agentAuth.agent.hostname)
+      ? agentAuth.agent.hostname
+      : routerName;
+    await touchSshAgentLastSeen(c.env.DB, agentAuth.agent.id, getClientIp(c));
+  }
+  const rl = await getIpCoordinator(c.env, rlKey).checkRateLimit(
+    "ssh_agent_cert_exchange",
+    120,
+    60_000,
+  );
+  if (!rl.allowed) {
+    return c.json({ error: "Rate limit exceeded." }, 429, {
+      "Retry-After": String(rl.retryAfterSeconds),
+    });
+  }
+
+  const caPubRaw = decodeBase64Raw(c.env.SSH_CA_ED25519_PUB_RAW_B64);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  let clientCert;
+  try {
+    clientCert = await parseAndVerifyOpenSshEd25519UserCert(clientCertificate, caPubRaw, nowSeconds);
+  } catch (err) {
+    return c.json(
+      { error: err instanceof Error ? err.message : "Invalid client SSH certificate." },
+      403,
+    );
+  }
+
+  const sourceAddrOpt = clientCert.criticalOptions["source-address"];
+  if (sourceAddrOpt) {
+    const cidrs = sourceAddrOpt
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!ipMatchesCidrs(clientIp, cidrs)) {
+      return c.json({ error: "Client IP does not match certificate source-address." }, 403);
+    }
+  }
+
+  const parentSerial = Number(clientCert.serial);
+  if (!Number.isSafeInteger(parentSerial) || parentSerial <= 0) {
+    return c.json({ error: "Invalid certificate serial." }, 403);
+  }
+  const auditRow = await findSshCertBySerial(c.env.DB, parentSerial);
+  if (!auditRow) {
+    return c.json({ error: "Unknown certificate serial." }, 403);
+  }
+  if (auditRow.revoked_at) {
+    return c.json({ error: "Certificate has been revoked." }, 403);
+  }
+  const owner = await findUserById(c.env.DB, auditRow.user_id);
+  if (!owner || owner.status !== "active") {
+    return c.json({ error: "Certificate owner account is inactive." }, 403);
+  }
+
+  let serviceName: string | undefined;
+  if (auditRow.service_principal_id) {
+    const sp = await findSshServicePrincipalById(c.env.DB, auditRow.service_principal_id);
+    if (!sp || sp.revoked_at || sp.owner_status !== "active") {
+      return c.json({ error: "Service principal has been revoked." }, 403);
+    }
+    serviceName = sp.name;
+  }
+
+  let linkedIsOwner = false;
+  let linkedAllowGroupRoot = false;
+  let linkedAllowedUsers: string[] | undefined;
+  let ownerIsAdmin = false;
+  if (agentAuth.mode === "linked") {
+    const linkedAuthz = await authorizeUserForLinkedAgent(c.env.DB, owner.id, agentAuth.agent.id);
+    if (!linkedAuthz.ok) {
+      return c.json({ error: linkedAuthz.error }, linkedAuthz.status);
+    }
+    linkedIsOwner = linkedAuthz.isOwner;
+    linkedAllowGroupRoot = linkedAuthz.agent.allow_group_root === 1;
+    linkedAllowedUsers = parseAllowedUsersCsv(linkedAuthz.agent.allowed_users_csv);
+    if (!auditRow.service_principal_id) {
+      const ownerGroups = await getUserGroups(c.env.DB, owner.id);
+      ownerIsAdmin = ownerGroups.includes("admins");
+    }
+  }
+
+  const authz = resolveCertExchangePrincipals({
+    clientPrincipals: clientCert.principals,
+    targetUser,
+    agentMode: agentAuth.mode,
+    linkedAgentId: agentAuth.mode === "linked" ? agentAuth.agent.id : undefined,
+    linkedAllowedUsers,
+    linkedIsOwner,
+    linkedAllowGroupRoot,
+    isServicePrincipal: Boolean(auditRow.service_principal_id),
+    ownerIsAdmin,
+  });
+  if (!authz.ok) {
+    return c.json({ error: authz.error }, 403);
+  }
+
+  const parentValidBefore = Number(clientCert.validBefore);
+  const upstreamValidBefore = Math.min(nowSeconds + SSH_AGENT_CERT_TTL_SECONDS, parentValidBefore);
+  if (upstreamValidBefore <= nowSeconds) {
+    return c.json({ error: "Certificate has expired." }, 403);
+  }
+  const upstreamTtl = Math.min(SSH_AGENT_CERT_TTL_SECONDS, Math.max(60, upstreamValidBefore - nowSeconds));
+  const extSet = new Set(clientCert.extensions);
+
+  const res = await issueSignedSshCertificate(c, {
+    user: owner,
+    groups: [],
+    amr: parseJsonStringArray(auditRow.amr_json),
+    authTime: nowSeconds,
+    issuedVia: "agent-cert-exchange",
+    publicKey,
+    explicitPrincipals: authz.principals,
+    agentId: agentAuth.mode === "linked" ? agentAuth.agent.id : undefined,
+    servicePrincipalId: auditRow.service_principal_id ?? null,
+    serviceName,
+    parentSerial,
+    routerName: effectiveRouterName,
+    sshClientIp: clientIp,
+    sourceAddressCidr: "127.0.0.1/32,::1/128",
+    ttlSeconds: upstreamTtl,
+    maxValidBefore: upstreamValidBefore,
+    allowPty: extSet.has("permit-pty"),
+    allowUserRc: extSet.has("permit-user-rc"),
+    allowPortForwarding: extSet.has("permit-port-forwarding"),
+    allowAgentForwarding: extSet.has("permit-agent-forwarding"),
+    allowX11Forwarding: extSet.has("permit-X11-forwarding"),
+    enforceFreshMfaForAdmin: false,
+  });
+
+  if (res.status !== 200) {
+    return c.json(res.body, res.status as 200, { "Cache-Control": "no-store" });
+  }
+  return c.json(
+    {
+      ...res.body,
+      parentSerial,
+    },
+    200,
+    { "Cache-Control": "no-store" },
+  );
+});
+
 app.post("/api/ssh/sign", async (c) => {
   const auth = await resolveBearerAccessToken(c.env, c.req.header("authorization") ?? null);
   if (!auth) {
@@ -3944,7 +4712,233 @@ app.post("/api/account/ssh/sign", async (c) => {
   return c.json(res.body, res.status as 200);
 });
 
+app.get("/api/account/ssh/service-principals", async (c) => {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  if (!ssoSession) {
+    return c.json({ error: "Active SSO session required." }, 401);
+  }
+  if (!isTrustedSsoSession(ssoSession)) {
+    return c.json(
+      { error: "SSH service principal management is disabled on temporary untrusted-device sessions." },
+      403,
+    );
+  }
+  const user = await findUserById(c.env.DB, ssoSession.user_id);
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Account is inactive." }, 401);
+  }
+  const rows = await listSshServicePrincipals(c.env.DB, { ownerUserId: user.id });
+  return c.json({ servicePrincipals: rows.map(toServicePrincipalSummary) });
+});
+
+app.post("/api/account/ssh/service-principals/revoke", async (c) => {
+  const ssoSession = await getSessionFromCookie(c, COOKIE_SSO, "sso");
+  if (!ssoSession) {
+    return c.json({ error: "Active SSO session required." }, 401);
+  }
+  if (!isTrustedSsoSession(ssoSession)) {
+    return c.json(
+      { error: "SSH service principal management is disabled on temporary untrusted-device sessions." },
+      403,
+    );
+  }
+  const user = await findUserById(c.env.DB, ssoSession.user_id);
+  if (!user || user.status !== "active") {
+    return c.json({ error: "Account is inactive." }, 401);
+  }
+  const body = await readJsonBody<{ id?: string }>(c);
+  const id = body?.id?.trim() ?? "";
+  if (!id) {
+    return c.json({ error: "id is required." }, 400);
+  }
+  const ok = await revokeSshServicePrincipal(c.env.DB, { id, ownerUserId: user.id });
+  if (!ok) {
+    return c.json({ error: "Service principal not found or already revoked." }, 404);
+  }
+  await writeAuditLog(c.env.DB, {
+    eventType: "ssh.service_principal_revoked",
+    userId: user.id,
+    actor: user.email,
+    ipAddress: getClientIp(c),
+    metadata: { servicePrincipalId: id },
+  });
+  return c.json({ ok: true, id });
+});
+
 // Admin SSH CA endpoints
+app.get("/api/admin/ssh/service-principals", async (c) => {
+  const ownerUserId = c.req.query("ownerUserId")?.trim() || undefined;
+  const rows = await listSshServicePrincipals(c.env.DB, { ownerUserId });
+  return c.json({ servicePrincipals: rows.map(toServicePrincipalSummary) });
+});
+
+app.post("/api/admin/ssh/service-principals", async (c) => {
+  const body = await readJsonBody<{
+    name?: string;
+    email?: string;
+    userId?: string;
+    authType?: "private_key_jwt" | "bearer_token";
+    publicJwk?: unknown;
+    allowedPrincipals?: string[] | string;
+    maxTtlSeconds?: number;
+    allowedCallerCidrs?: string[] | string;
+    certSourceAddress?: string | null;
+    allowPty?: boolean;
+    allowPortForwarding?: boolean;
+    allowAgentForwarding?: boolean;
+    allowUserRc?: boolean;
+  }>(c);
+
+  const name = body?.name?.trim() ?? "";
+  if (!SERVICE_PRINCIPAL_NAME_RE.test(name)) {
+    return c.json(
+      { error: "name must be 3-64 characters matching [a-zA-Z0-9._-]." },
+      400,
+    );
+  }
+  const existingName = await findSshServicePrincipalByName(c.env.DB, name);
+  if (existingName) {
+    return c.json({ error: `Service principal "${name}" already exists.` }, 409);
+  }
+
+  let owner: UserRow | null = null;
+  if (body?.userId) {
+    owner = await findUserById(c.env.DB, body.userId);
+  } else if (body?.email) {
+    owner = await findUserByIdentifier(c.env.DB, body.email);
+  }
+  if (!owner || owner.status !== "active") {
+    return c.json({ error: "Active owner user not found." }, 404);
+  }
+
+  const authType = body?.authType ?? "private_key_jwt";
+  if (authType !== "private_key_jwt" && authType !== "bearer_token") {
+    return c.json({ error: "authType must be private_key_jwt or bearer_token." }, 400);
+  }
+
+  let publicJwkJson: string | null = null;
+  let rawBearerToken: string | null = null;
+  let tokenHash: string | null = null;
+  let tokenPrefix: string | null = null;
+  if (authType === "private_key_jwt") {
+    try {
+      const normalized = normalizeClientAssertionPublicJwk(body?.publicJwk);
+      publicJwkJson = JSON.stringify(normalized);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : "Invalid publicJwk." },
+        400,
+      );
+    }
+  } else {
+    rawBearerToken = `bhs_${randomToken(32)}`;
+    tokenHash = await sha256Hex(rawBearerToken);
+    tokenPrefix = rawBearerToken.slice(0, 10);
+  }
+
+  const parsedPrincipals = parseRequestedPrincipals(body?.allowedPrincipals) ?? [];
+  const allowedPrincipals = Array.from(new Set(parsedPrincipals));
+  if (allowedPrincipals.length === 0) {
+    return c.json({ error: "At least one allowed principal is required." }, 400);
+  }
+  for (const p of allowedPrincipals) {
+    if (!SERVICE_PRINCIPAL_ENTRY_RE.test(p) || p.startsWith("bh-agent.")) {
+      return c.json({ error: `Invalid or reserved principal: ${p}` }, 400);
+    }
+  }
+
+  const rawMaxTtl =
+    typeof body?.maxTtlSeconds === "number" && Number.isFinite(body.maxTtlSeconds)
+      ? Math.floor(body.maxTtlSeconds)
+      : 900;
+  const maxTtlSeconds = Math.min(Math.max(rawMaxTtl, 60), 3600);
+
+  const callerCidrs = parseRequestedPrincipals(body?.allowedCallerCidrs) ?? [];
+  for (const cidr of callerCidrs) {
+    if (!isValidCidr(cidr)) {
+      return c.json({ error: `Invalid caller CIDR: ${cidr}` }, 400);
+    }
+  }
+
+  let certSourceAddress: string | null = null;
+  if (typeof body?.certSourceAddress === "string" && body.certSourceAddress.trim().length > 0) {
+    const parts = body.certSourceAddress
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const cidr of parts) {
+      if (!isValidCidr(cidr)) {
+        return c.json({ error: `Invalid certSourceAddress CIDR: ${cidr}` }, 400);
+      }
+    }
+    certSourceAddress = parts.join(",");
+  }
+
+  const id = `svc_${generateSshAgentId()}`;
+  await createSshServicePrincipal(c.env.DB, {
+    id,
+    name,
+    ownerUserId: owner.id,
+    authType,
+    publicJwkJson,
+    tokenHash,
+    tokenPrefix,
+    allowedPrincipals,
+    maxTtlSeconds,
+    allowedCallerCidrs: callerCidrs,
+    certSourceAddress,
+    allowPty: body?.allowPty === true,
+    allowPortForwarding: body?.allowPortForwarding === true,
+    allowAgentForwarding: body?.allowAgentForwarding === true,
+    allowUserRc: body?.allowUserRc === true,
+  });
+
+  await writeAuditLog(c.env.DB, {
+    eventType: "admin.ssh_service_principal_created",
+    userId: owner.id,
+    actor: "admin-api",
+    ipAddress: getClientIp(c),
+    metadata: { id, name, authType, allowedPrincipals, maxTtlSeconds, callerCidrs },
+  });
+
+  const created = await findSshServicePrincipalById(c.env.DB, id);
+  return c.json(
+    {
+      servicePrincipal: created ? toServicePrincipalSummary(created) : { id, name },
+      ...(rawBearerToken ? { bearerToken: rawBearerToken } : {}),
+    },
+    201,
+    { "Cache-Control": "no-store" },
+  );
+});
+
+app.post("/api/admin/ssh/service-principals/revoke", async (c) => {
+  const body = await readJsonBody<{ id?: string; name?: string }>(c);
+  const rawId = body?.id?.trim() ?? "";
+  const rawName = body?.name?.trim() ?? "";
+  if (!rawId && !rawName) {
+    return c.json({ error: "id or name is required." }, 400);
+  }
+  const existing = rawId
+    ? await findSshServicePrincipalById(c.env.DB, rawId)
+    : await findSshServicePrincipalByName(c.env.DB, rawName);
+  if (!existing) {
+    return c.json({ error: "Service principal not found." }, 404);
+  }
+  const ok = await revokeSshServicePrincipal(c.env.DB, { id: existing.id });
+  if (!ok) {
+    return c.json({ ok: true, id: existing.id, name: existing.name, alreadyRevoked: true, revokedAt: existing.revoked_at });
+  }
+  await writeAuditLog(c.env.DB, {
+    eventType: "admin.ssh_service_principal_revoked",
+    userId: existing.owner_user_id,
+    actor: "admin-api",
+    ipAddress: getClientIp(c),
+    metadata: { id: existing.id, name: existing.name },
+  });
+  return c.json({ ok: true, id: existing.id, name: existing.name });
+});
+
 app.get("/api/admin/ssh/certs", async (c) => {
   const userId = c.req.query("userId")?.trim() || undefined;
   const activeOnly = c.req.query("activeOnly") === "true";
@@ -3960,6 +4954,7 @@ app.get("/api/admin/ssh/certs", async (c) => {
       fingerprint: r.pubkey_fingerprint,
       amr: parseJsonStringArray(r.amr_json),
       issuedVia: r.issued_via,
+      servicePrincipalId: r.service_principal_id ?? null,
       ipAddress: r.ip_address,
       validAfter: r.valid_after,
       validBefore: r.valid_before,

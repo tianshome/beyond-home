@@ -905,8 +905,8 @@ setup_ssh_ca() {
 
     if [ -n "$AGENT_ID" ]; then
       # Strip stale bh-agent.* entries and legacy global shared-token principals
-      if $SUDO grep -Eq '^(bh-agent\.[a-z0-9]+\.|j7n-ssh-root$|j7n-ssh-admins$)' "$pfile" 2>/dev/null; then
-        $SUDO grep -Ev '^(bh-agent\.[a-z0-9]+\.|j7n-ssh-root$|j7n-ssh-admins$)' "$pfile" > "$TMP_DIR/pfile.clean" || true
+      if $SUDO grep -Eq '^(bh-agent\.[a-z0-9]+\.|j7n-ssh-root$|j7n-ssh-admins$|j7n-ssh-ansible-routers$|j7n-ssh-ansible-ro$)' "$pfile" 2>/dev/null; then
+        $SUDO grep -Ev '^(bh-agent\.[a-z0-9]+\.|j7n-ssh-root$|j7n-ssh-admins$|j7n-ssh-ansible-routers$|j7n-ssh-ansible-ro$)' "$pfile" > "$TMP_DIR/pfile.clean" || true
         $SUDO install -m 0644 -o root -g root "$TMP_DIR/pfile.clean" "$pfile"
       fi
       local scoped_principal="bh-agent.${AGENT_ID}.${u}"
@@ -940,8 +940,8 @@ setup_ssh_ca() {
     local legacy_user lpfile
     for legacy_user in root ubuntu; do
       lpfile="${SSH_CA_PRINCIPALS_DIR}/${legacy_user}"
-      if $SUDO test -f "$lpfile" && $SUDO grep -Eq '^(j7n-ssh-root|j7n-ssh-admins)$' "$lpfile" 2>/dev/null; then
-        $SUDO grep -Ev '^(j7n-ssh-root|j7n-ssh-admins)$' "$lpfile" > "$TMP_DIR/pfile.clean" || true
+      if $SUDO test -f "$lpfile" && $SUDO grep -Eq '^(j7n-ssh-root|j7n-ssh-admins|j7n-ssh-ansible-routers|j7n-ssh-ansible-ro)$' "$lpfile" 2>/dev/null; then
+        $SUDO grep -Ev '^(j7n-ssh-root|j7n-ssh-admins|j7n-ssh-ansible-routers|j7n-ssh-ansible-ro)$' "$lpfile" > "$TMP_DIR/pfile.clean" || true
         $SUDO install -m 0644 -o root -g root "$TMP_DIR/pfile.clean" "$lpfile"
       fi
     done
@@ -1193,7 +1193,7 @@ write_systemd_unit() {
     daemon_allowed_users="*"
   fi
   local allowed_line="  -allowed-users \"${daemon_allowed_users}\""
-  if [ -n "$HOST_KEYS" ]; then
+  if [ -n "$HOST_KEYS" ] || [ "$NO_SSH_CA" -eq 0 ]; then
     allowed_line="${allowed_line} \\"
   fi
   {
@@ -1214,7 +1214,15 @@ ExecStart=${BIN_PATH} \\
 ${allowed_line}
 EOF
     if [ -n "$HOST_KEYS" ]; then
-      printf '  -host-keys %s\n' "$HOST_KEYS"
+      if [ "$NO_SSH_CA" -eq 0 ]; then
+        printf '  -host-keys %s \\\n' "$HOST_KEYS"
+      else
+        printf '  -host-keys %s\n' "$HOST_KEYS"
+      fi
+    fi
+    if [ "$NO_SSH_CA" -eq 0 ]; then
+      printf '  -ca-pubkey-file %s \\\n' "$SSH_CA_PUBKEY_DEST"
+      printf '  -principals-dir %s\n' "$SSH_CA_PRINCIPALS_DIR"
     fi
     cat <<'EOF'
 KillMode=process

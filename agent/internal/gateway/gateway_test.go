@@ -62,6 +62,16 @@ type ptyObservation struct {
 
 func startMockSSHD(t *testing.T, hostSigner ssh.Signer, caPub ssh.PublicKey) (string, <-chan ptyObservation) {
 	t.Helper()
+	return startMockSSHDWithPrincipalFn(t, hostSigner, caPub, func(user string) string { return user })
+}
+
+func startMockSSHDWithPrincipalFn(
+	t *testing.T,
+	hostSigner ssh.Signer,
+	caPub ssh.PublicKey,
+	principalFn func(user string) string,
+) (string, <-chan ptyObservation) {
+	t.Helper()
 	checker := &ssh.CertChecker{
 		IsUserAuthority: func(auth ssh.PublicKey) bool {
 			return bytes.Equal(auth.Marshal(), caPub.Marshal())
@@ -73,7 +83,11 @@ func startMockSSHD(t *testing.T, hostSigner ssh.Signer, caPub ssh.PublicKey) (st
 			if !ok {
 				return nil, fmt.Errorf("expected certificate")
 			}
-			if err := checker.CheckCert(conn.User(), cert); err != nil {
+			expectedPrincipal := conn.User()
+			if principalFn != nil {
+				expectedPrincipal = principalFn(conn.User())
+			}
+			if err := checker.CheckCert(expectedPrincipal, cert); err != nil {
 				return nil, err
 			}
 			return &ssh.Permissions{}, nil
@@ -978,4 +992,565 @@ func TestGatewayAcceptBackoffAndMaxConnections(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("Serve did not exit after cancel")
 	}
+}
+
+func TestGatewayDualModeCertExchangeAndCaptiveFallback(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("ssh binary not found")
+	}
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen binary not found")
+	}
+
+	tmpDir := t.TempDir()
+	hostKeyPath, _, hostSigner := writeTempEd25519Key(t, tmpDir, "ssh_host_ed25519_key")
+	_, _, caSigner := writeTempEd25519Key(t, tmpDir, "ca_ed25519")
+	caPubPath := filepath.Join(tmpDir, "ca.pub")
+	if err := os.WriteFile(caPubPath, ssh.MarshalAuthorizedKey(caSigner.PublicKey()), 0o644); err != nil {
+		t.Fatalf("write ca.pub: %v", err)
+	}
+	principalsDir := filepath.Join(tmpDir, "auth_principals")
+	if err := os.MkdirAll(principalsDir, 0o755); err != nil {
+		t.Fatalf("mkdir principals: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(principalsDir, "root"), []byte("j7n-ssh-root\nj7n-ssh-ansible-routers\n"), 0o644); err != nil {
+		t.Fatalf("write root principals: %v", err)
+	}
+
+	upstreamAddr, _ := startMockSSHD(t, hostSigner, caSigner.PublicKey())
+	const testToken = "test-dual-mode-agent-token-1234567890"
+	var exchangeCount atomic.Int64
+	var rejectExchange atomic.Bool
+	var captiveCount atomic.Int64
+
+	idpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+testToken {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/ssh/agent/cert-exchange":
+			exchangeCount.Add(1)
+			if rejectExchange.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(certExchangeResp{Error: "Certificate has been revoked."})
+				return
+			}
+			var req certExchangeReq
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, `{"error":"bad json"}`, http.StatusBadRequest)
+				return
+			}
+			pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(req.PublicKey))
+			if err != nil {
+				http.Error(w, `{"error":"bad pubkey"}`, http.StatusBadRequest)
+				return
+			}
+			now := time.Now()
+			upCert := &ssh.Certificate{
+				Key:             pub,
+				Serial:          202,
+				CertType:        ssh.UserCert,
+				KeyId:           "via=agent-cert-exchange,host=" + req.RouterName,
+				ValidPrincipals: []string{req.TargetUser},
+				ValidAfter:      uint64(now.Add(-60 * time.Second).Unix()),
+				ValidBefore:     uint64(now.Add(120 * time.Second).Unix()),
+				Permissions: ssh.Permissions{
+					CriticalOptions: map[string]string{"source-address": "127.0.0.1/32,::1/128"},
+				},
+			}
+			if err := upCert.SignCert(rand.Reader, caSigner); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(certExchangeResp{
+				Certificate:  string(ssh.MarshalAuthorizedKey(upCert)),
+				Serial:       202,
+				ParentSerial: 101,
+				KeyID:        upCert.KeyId,
+				Principals:   upCert.ValidPrincipals,
+			})
+		case "/api/ssh/agent/session":
+			captiveCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(sessionCreateResp{
+				Code:      "FALL-BACK",
+				URL:       "https://auth.example.org/ssh/FALL-BACK",
+				PollToken: "poll-fallback",
+				ExpiresIn: 120,
+			})
+		case "/api/ssh/agent/wait":
+			var req sessionWaitReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(sessionWaitResp{Status: "denied"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(idpSrv.Close)
+
+	gw, err := New(Config{
+		ListenAddr:      "127.0.0.1:0",
+		UpstreamAddr:    upstreamAddr,
+		IdpBaseURL:      idpSrv.URL,
+		RouterName:      "router-dual",
+		AgentToken:      testToken,
+		AllowedUsers:    []string{"root", "ubuntu"},
+		HostKeyPaths:    []string{hostKeyPath},
+		CAPubKeyPath:    caPubPath,
+		PrincipalsDir:   principalsDir,
+		PerPrefixPerMin: 20,
+		PollWaitMs:      2000,
+		Logger:          log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+	})
+	go func() { _ = gw.Serve(ctx, ln) }()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+
+	// Create client Ed25519 key + CA-signed cert via ssh-keygen-compatible format.
+	clientKeyPath := filepath.Join(tmpDir, "client_ed25519")
+	if out, err := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-f", clientKeyPath).CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen client: %v (%s)", err, out)
+	}
+	rawClientPub, err := os.ReadFile(clientKeyPath + ".pub")
+	if err != nil {
+		t.Fatalf("read client pub: %v", err)
+	}
+	clientPub, _, _, _, err := ssh.ParseAuthorizedKey(rawClientPub)
+	if err != nil {
+		t.Fatalf("parse client pub: %v", err)
+	}
+	now := time.Now()
+	clientCert := &ssh.Certificate{
+		Key:             clientPub,
+		Serial:          101,
+		CertType:        ssh.UserCert,
+		KeyId:           "svc=test-ansible",
+		ValidPrincipals: []string{"j7n-ssh-ansible-routers"},
+		ValidAfter:      uint64(now.Add(-60 * time.Second).Unix()),
+		ValidBefore:     uint64(now.Add(600 * time.Second).Unix()),
+	}
+	if err := clientCert.SignCert(rand.Reader, caSigner); err != nil {
+		t.Fatalf("sign client cert: %v", err)
+	}
+	clientCertPath := clientKeyPath + "-cert.pub"
+	if err := os.WriteFile(clientCertPath, ssh.MarshalAuthorizedKey(clientCert), 0o644); err != nil {
+		t.Fatalf("write client cert: %v", err)
+	}
+
+	t.Run("valid_cert_authenticates_cleanly_with_controlmaster", func(t *testing.T) {
+		sockDir, err := os.MkdirTemp("/tmp", "bh-cm-")
+		if err != nil {
+			t.Fatalf("mkdtemp sockDir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		ctrlSock := filepath.Join(sockDir, "cm-%C")
+		for i, cmdName := range []string{"first-cmd", "second-cmd"} {
+			cmd := exec.Command("ssh",
+				"-F", "/dev/null",
+				"-o", "StrictHostKeyChecking=no",
+				"-o", "UserKnownHostsFile=/dev/null",
+				"-o", "IdentitiesOnly=yes",
+				"-o", "PreferredAuthentications=publickey",
+				"-o", "BatchMode=yes",
+				"-o", "ControlMaster=auto",
+				"-o", "ControlPersist=30s",
+				"-o", "ControlPath="+ctrlSock,
+				"-o", "IdentityFile="+clientKeyPath,
+				"-o", "CertificateFile="+clientCertPath,
+				"-p", port,
+				"root@127.0.0.1",
+				cmdName,
+			)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("cmd %d failed: %v (stderr=%q)", i, err, stderr.String())
+			}
+			if stdout.String() != "ok:"+cmdName+"\n" {
+				t.Fatalf("unexpected stdout: %q", stdout.String())
+			}
+			if strings.Contains(stderr.String(), "Authenticate this SSH session") || strings.ContainsAny(stderr.String(), "▀▄█") {
+				t.Fatalf("cert login must not emit QR/notice on stderr: %q", stderr.String())
+			}
+		}
+		if got := exchangeCount.Load(); got != 1 {
+			t.Fatalf("expected ControlMaster to reuse 1 cert-exchange call, got %d", got)
+		}
+		if got := captiveCount.Load(); got != 0 {
+			t.Fatalf("expected 0 captive sessions, got %d", got)
+		}
+	})
+
+	t.Run("plain_static_key_rejected_in_batch_mode", func(t *testing.T) {
+		staticKeyPath := filepath.Join(tmpDir, "static_only_ed25519")
+		if out, err := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-f", staticKeyPath).CombinedOutput(); err != nil {
+			t.Fatalf("ssh-keygen static: %v (%s)", err, out)
+		}
+		beforeEx := exchangeCount.Load()
+		beforeCap := captiveCount.Load()
+		cmd := exec.Command("ssh",
+			"-F", "/dev/null",
+			"-o", "StrictHostKeyChecking=no",
+			"-o", "UserKnownHostsFile=/dev/null",
+			"-o", "IdentitiesOnly=yes",
+			"-o", "PreferredAuthentications=publickey",
+			"-o", "BatchMode=yes",
+			"-o", "IdentityFile="+staticKeyPath,
+			"-p", port,
+			"root@127.0.0.1",
+			"should-fail",
+		)
+		if err := cmd.Run(); err == nil {
+			t.Fatalf("expected plain static key to be rejected")
+		}
+		if exchangeCount.Load() != beforeEx || captiveCount.Load() != beforeCap {
+			t.Fatalf("static key must not call cert-exchange or create captive session")
+		}
+	})
+
+	t.Run("revoked_cert_rejected_in_batch_mode", func(t *testing.T) {
+		rejectExchange.Store(true)
+		t.Cleanup(func() { rejectExchange.Store(false) })
+		cmd := exec.Command("ssh",
+			"-F", "/dev/null",
+			"-o", "StrictHostKeyChecking=no",
+			"-o", "UserKnownHostsFile=/dev/null",
+			"-o", "IdentitiesOnly=yes",
+			"-o", "PreferredAuthentications=publickey",
+			"-o", "BatchMode=yes",
+			"-o", "IdentityFile="+clientKeyPath,
+			"-o", "CertificateFile="+clientCertPath,
+			"-p", port,
+			"root@127.0.0.1",
+			"should-fail-revoked",
+		)
+		if err := cmd.Run(); err == nil {
+			t.Fatalf("expected revoked cert to be rejected")
+		}
+	})
+
+	t.Run("uncertified_client_with_8_dummy_keys_falls_back_to_captive_qr", func(t *testing.T) {
+		agentSock := startDummySSHAgent(t, tmpDir, 8)
+		cmd := exec.Command("ssh",
+			"-F", "/dev/null",
+			"-o", "StrictHostKeyChecking=no",
+			"-o", "UserKnownHostsFile=/dev/null",
+			"-p", port,
+			"root@127.0.0.1",
+			"interactive-fallback",
+		)
+		cmd.Env = append(os.Environ(), "SSH_AUTH_SOCK="+agentSock)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		cmd.Stdin = strings.NewReader("")
+		_ = cmd.Run() // mock IdP returns denied, which still proves QR was emitted
+		if !strings.Contains(stderr.String(), "https://auth.example.org/ssh/FALL-BACK") {
+			t.Fatalf("expected captive QR URL fallback, got stderr=%q", stderr.String())
+		}
+	})
+}
+
+func TestGatewayLinkedAgentCertExchange(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("ssh binary not found")
+	}
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen binary not found")
+	}
+
+	const agentID = "abcdefgh23456789"
+	const linkedToken = "bha_test_linked_token_1234567890"
+
+	tmpDir := t.TempDir()
+	hostKeyPath, _, hostSigner := writeTempEd25519Key(t, tmpDir, "ssh_host_ed25519_key")
+	_, _, caSigner := writeTempEd25519Key(t, tmpDir, "ca_ed25519")
+	caPubPath := filepath.Join(tmpDir, "ca.pub")
+	if err := os.WriteFile(caPubPath, ssh.MarshalAuthorizedKey(caSigner.PublicKey()), 0o644); err != nil {
+		t.Fatalf("write ca.pub: %v", err)
+	}
+	principalsDir := filepath.Join(tmpDir, "auth_principals")
+	if err := os.MkdirAll(principalsDir, 0o755); err != nil {
+		t.Fatalf("mkdir principals: %v", err)
+	}
+	// Only write the isolated linked-agent principal for root (and intentionally omit jacob).
+	if err := os.WriteFile(filepath.Join(principalsDir, "root"), []byte("bh-agent."+agentID+".root\n"), 0o644); err != nil {
+		t.Fatalf("write root principals: %v", err)
+	}
+
+	upstreamAddr, _ := startMockSSHDWithPrincipalFn(t, hostSigner, caSigner.PublicKey(), func(user string) string {
+		return "bh-agent." + agentID + "." + user
+	})
+
+	var exchangeCount atomic.Int64
+	var rejectExchange atomic.Bool
+	var captiveCount atomic.Int64
+
+	idpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+linkedToken {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/ssh/agent/cert-exchange":
+			exchangeCount.Add(1)
+			if rejectExchange.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(certExchangeResp{Error: "Forbidden by linked agent policy."})
+				return
+			}
+			var req certExchangeReq
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, `{"error":"bad json"}`, http.StatusBadRequest)
+				return
+			}
+			pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(req.PublicKey))
+			if err != nil {
+				http.Error(w, `{"error":"bad pubkey"}`, http.StatusBadRequest)
+				return
+			}
+			now := time.Now()
+			upCert := &ssh.Certificate{
+				Key:             pub,
+				Serial:          303,
+				CertType:        ssh.UserCert,
+				KeyId:           "via=agent-cert-exchange,agent=" + agentID + ",host=" + req.RouterName,
+				ValidPrincipals: []string{"bh-agent." + agentID + "." + req.TargetUser},
+				ValidAfter:      uint64(now.Add(-60 * time.Second).Unix()),
+				ValidBefore:     uint64(now.Add(120 * time.Second).Unix()),
+				Permissions: ssh.Permissions{
+					CriticalOptions: map[string]string{"source-address": "127.0.0.1/32,::1/128"},
+				},
+			}
+			if err := upCert.SignCert(rand.Reader, caSigner); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(certExchangeResp{
+				Certificate:  string(ssh.MarshalAuthorizedKey(upCert)),
+				Serial:       303,
+				ParentSerial: 101,
+				KeyID:        upCert.KeyId,
+				Principals:   upCert.ValidPrincipals,
+			})
+		case "/api/ssh/agent/session":
+			captiveCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(sessionCreateResp{
+				Code:      "LINK-QR01",
+				URL:       "https://auth.example.org/ssh/LINK-QR01",
+				PollToken: "poll-linked",
+				ExpiresIn: 120,
+			})
+		case "/api/ssh/agent/wait":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(sessionWaitResp{Status: "denied"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(idpSrv.Close)
+
+	gw, err := New(Config{
+		ListenAddr:      "127.0.0.1:0",
+		UpstreamAddr:    upstreamAddr,
+		IdpBaseURL:      idpSrv.URL,
+		RouterName:      "linked-host",
+		AgentToken:      linkedToken,
+		AgentID:         agentID,
+		AllowedUsers:    []string{"*"},
+		HostKeyPaths:    []string{hostKeyPath},
+		CAPubKeyPath:    caPubPath,
+		PrincipalsDir:   principalsDir,
+		PerPrefixPerMin: 20,
+		PollWaitMs:      2000,
+		Logger:          log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("gateway.New: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+	})
+	go func() { _ = gw.Serve(ctx, ln) }()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+
+	makeClientCert := func(name string, principals []string) (string, string) {
+		keyPath := filepath.Join(tmpDir, name+"_ed25519")
+		if out, err := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-f", keyPath).CombinedOutput(); err != nil {
+			t.Fatalf("ssh-keygen %s: %v (%s)", name, err, out)
+		}
+		rawPub, err := os.ReadFile(keyPath + ".pub")
+		if err != nil {
+			t.Fatalf("read %s pub: %v", name, err)
+		}
+		pub, _, _, _, err := ssh.ParseAuthorizedKey(rawPub)
+		if err != nil {
+			t.Fatalf("parse %s pub: %v", name, err)
+		}
+		now := time.Now()
+		cert := &ssh.Certificate{
+			Key:             pub,
+			Serial:          101,
+			CertType:        ssh.UserCert,
+			KeyId:           "svc=" + name,
+			ValidPrincipals: principals,
+			ValidAfter:      uint64(now.Add(-60 * time.Second).Unix()),
+			ValidBefore:     uint64(now.Add(600 * time.Second).Unix()),
+		}
+		if err := cert.SignCert(rand.Reader, caSigner); err != nil {
+			t.Fatalf("sign %s cert: %v", name, err)
+		}
+		certPath := keyPath + "-cert.pub"
+		if err := os.WriteFile(certPath, ssh.MarshalAuthorizedKey(cert), 0o644); err != nil {
+			t.Fatalf("write %s cert: %v", name, err)
+		}
+		return keyPath, certPath
+	}
+
+	rootKeyPath, rootCertPath := makeClientCert("ansible_root", []string{"j7n-ssh-ansible-routers"})
+	jacobKeyPath, jacobCertPath := makeClientCert("admin_jacob", []string{"j7n-ssh-admins"})
+
+	t.Run("root_cert_authenticates_against_isolated_bh_agent_principal", func(t *testing.T) {
+		cmd := exec.Command("ssh",
+			"-F", "/dev/null",
+			"-o", "StrictHostKeyChecking=no",
+			"-o", "UserKnownHostsFile=/dev/null",
+			"-o", "IdentitiesOnly=yes",
+			"-o", "PreferredAuthentications=publickey",
+			"-o", "BatchMode=yes",
+			"-o", "IdentityFile="+rootKeyPath,
+			"-o", "CertificateFile="+rootCertPath,
+			"-p", port,
+			"root@127.0.0.1",
+			"linked-root-cmd",
+		)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("linked root auth failed: %v (stderr=%q)", err, stderr.String())
+		}
+		if stdout.String() != "ok:linked-root-cmd\n" {
+			t.Fatalf("unexpected stdout: %q", stdout.String())
+		}
+	})
+
+	t.Run("dynamic_user_without_local_principals_file_authenticates", func(t *testing.T) {
+		cmd := exec.Command("ssh",
+			"-F", "/dev/null",
+			"-o", "StrictHostKeyChecking=no",
+			"-o", "UserKnownHostsFile=/dev/null",
+			"-o", "IdentitiesOnly=yes",
+			"-o", "PreferredAuthentications=publickey",
+			"-o", "BatchMode=yes",
+			"-o", "IdentityFile="+jacobKeyPath,
+			"-o", "CertificateFile="+jacobCertPath,
+			"-p", port,
+			"jacob@127.0.0.1",
+			"linked-jacob-cmd",
+		)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("linked jacob auth failed: %v (stderr=%q)", err, stderr.String())
+		}
+		if stdout.String() != "ok:linked-jacob-cmd\n" {
+			t.Fatalf("unexpected stdout: %q", stdout.String())
+		}
+	})
+
+	t.Run("plain_static_key_rejected_without_calling_idp", func(t *testing.T) {
+		staticKeyPath := filepath.Join(tmpDir, "static_linked_ed25519")
+		if out, err := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-f", staticKeyPath).CombinedOutput(); err != nil {
+			t.Fatalf("ssh-keygen static: %v (%s)", err, out)
+		}
+		beforeEx := exchangeCount.Load()
+		beforeCap := captiveCount.Load()
+		cmd := exec.Command("ssh",
+			"-F", "/dev/null",
+			"-o", "StrictHostKeyChecking=no",
+			"-o", "UserKnownHostsFile=/dev/null",
+			"-o", "IdentitiesOnly=yes",
+			"-o", "PreferredAuthentications=publickey",
+			"-o", "BatchMode=yes",
+			"-o", "IdentityFile="+staticKeyPath,
+			"-p", port,
+			"root@127.0.0.1",
+			"should-fail",
+		)
+		if err := cmd.Run(); err == nil {
+			t.Fatalf("expected plain static key to be rejected")
+		}
+		if exchangeCount.Load() != beforeEx || captiveCount.Load() != beforeCap {
+			t.Fatalf("static key must not call cert-exchange or create captive session")
+		}
+	})
+
+	t.Run("idp_403_rejected_in_batch_mode", func(t *testing.T) {
+		rejectExchange.Store(true)
+		t.Cleanup(func() { rejectExchange.Store(false) })
+		cmd := exec.Command("ssh",
+			"-F", "/dev/null",
+			"-o", "StrictHostKeyChecking=no",
+			"-o", "UserKnownHostsFile=/dev/null",
+			"-o", "IdentitiesOnly=yes",
+			"-o", "PreferredAuthentications=publickey",
+			"-o", "BatchMode=yes",
+			"-o", "IdentityFile="+rootKeyPath,
+			"-o", "CertificateFile="+rootCertPath,
+			"-p", port,
+			"root@127.0.0.1",
+			"should-fail-403",
+		)
+		if err := cmd.Run(); err == nil {
+			t.Fatalf("expected IdP 403 rejection in batch mode")
+		}
+	})
+
+	t.Run("uncertified_client_falls_back_to_captive_qr", func(t *testing.T) {
+		agentSock := startDummySSHAgent(t, tmpDir, 4)
+		cmd := exec.Command("ssh",
+			"-F", "/dev/null",
+			"-o", "StrictHostKeyChecking=no",
+			"-o", "UserKnownHostsFile=/dev/null",
+			"-p", port,
+			"root@127.0.0.1",
+			"interactive-linked-fallback",
+		)
+		cmd.Env = append(os.Environ(), "SSH_AUTH_SOCK="+agentSock)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		cmd.Stdin = strings.NewReader("")
+		_ = cmd.Run()
+		if !strings.Contains(stderr.String(), "https://auth.example.org/ssh/LINK-QR01") {
+			t.Fatalf("expected captive QR URL fallback, got stderr=%q", stderr.String())
+		}
+	})
 }

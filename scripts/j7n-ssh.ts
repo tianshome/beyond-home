@@ -9,18 +9,25 @@
  *   j7n-ssh ca-pub [--url https://auth.example.org]
  */
 
-import { execFileSync } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
+  openSync,
   readFileSync,
   renameSync,
+  rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 function resolveDefaultBaseUrl(): string {
   if (process.env.SSO_BASE_URL?.trim()) {
@@ -52,6 +59,7 @@ const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
 interface ParsedArgs {
   command: string | undefined;
   flags: Record<string, string>;
+  rest: string[];
 }
 
 interface DeviceAuthResponse {
@@ -85,8 +93,13 @@ interface SignResponse {
 function parseArgs(argv: string[]): ParsedArgs {
   let command: string | undefined;
   const flags: Record<string, string> = {};
+  const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i] ?? "";
+    if (arg === "--") {
+      rest.push(...argv.slice(i + 1));
+      break;
+    }
     if (arg.startsWith("--")) {
       const eq = arg.indexOf("=");
       if (eq > 0) {
@@ -107,7 +120,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       throw new Error(`Unexpected positional argument: ${arg}`);
     }
   }
-  return { command, flags };
+  return { command, flags, rest };
 }
 
 function expandHome(inputPath: string): string {
@@ -459,29 +472,324 @@ async function cmdCaPub(flags: Record<string, string>): Promise<void> {
   console.log(text);
 }
 
+interface ServicePrincipalConfig {
+  servicePrincipalId: string;
+  name?: string;
+  idpBaseUrl?: string;
+  authType: "private_key_jwt" | "bearer_token";
+  privateJwk?: JsonWebKey & { kid?: string; alg?: string };
+  bearerToken?: string;
+  defaultPrincipals?: string[];
+  defaultTtlSeconds?: number;
+}
+
+function base64Url(bytes: Uint8Array): string {
+  return Buffer.from(bytes).toString("base64url");
+}
+
+function loadServiceConfig(configPath: string): ServicePrincipalConfig {
+  const fullPath = expandHome(configPath);
+  const raw = readFileSync(fullPath, "utf8");
+  const parsed = JSON.parse(raw) as ServicePrincipalConfig;
+  if (!parsed.servicePrincipalId || !parsed.authType) {
+    throw new Error(`Invalid service config at ${fullPath}: missing servicePrincipalId or authType`);
+  }
+  if (parsed.authType === "private_key_jwt" && !parsed.privateJwk) {
+    throw new Error(`Invalid service config at ${fullPath}: missing privateJwk`);
+  }
+  if (parsed.authType === "bearer_token" && !parsed.bearerToken) {
+    throw new Error(`Invalid service config at ${fullPath}: missing bearerToken`);
+  }
+  return parsed;
+}
+
+async function buildClientAssertion(
+  cfg: ServicePrincipalConfig,
+  audienceUrl: string,
+  publicKeyLine: string,
+): Promise<string> {
+  const jwk = cfg.privateJwk!;
+  const isEd25519 = jwk.kty === "OKP" && jwk.crv === "Ed25519";
+  const alg = isEd25519 ? "EdDSA" : "ES256";
+  const header: Record<string, string> = { alg, typ: "JWT" };
+  if (typeof jwk.kid === "string" && jwk.kid) {
+    header.kid = jwk.kid;
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const pubHash = createHash("sha256").update(publicKeyLine.trim()).digest().toString("base64url");
+  const payload = {
+    iss: cfg.servicePrincipalId,
+    sub: cfg.servicePrincipalId,
+    aud: audienceUrl,
+    iat: nowSec,
+    exp: nowSec + 60,
+    jti: randomUUID(),
+    pubkey_sha256: pubHash,
+  };
+  const signingInput =
+    `${base64Url(Buffer.from(JSON.stringify(header)))}.${base64Url(Buffer.from(JSON.stringify(payload)))}`;
+
+  const key = isEd25519
+    ? await crypto.subtle.importKey("jwk", { ...jwk, ext: true, key_ops: ["sign"] }, { name: "Ed25519" }, false, ["sign"])
+    : await crypto.subtle.importKey(
+        "jwk",
+        { ...jwk, ext: true, key_ops: ["sign"] },
+        { name: "ECDSA", namedCurve: "P-256" },
+        false,
+        ["sign"],
+      );
+  const sigBuf = isEd25519
+    ? await crypto.subtle.sign({ name: "Ed25519" }, key, Buffer.from(signingInput))
+    : await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, Buffer.from(signingInput));
+  return `${signingInput}.${base64Url(new Uint8Array(sigBuf))}`;
+}
+
+async function mintServiceCert(opts: {
+  cfg: ServicePrincipalConfig;
+  baseUrl: string;
+  publicKeyLine: string;
+  principals?: string[];
+  ttlSeconds?: number;
+  runLabel?: string;
+}): Promise<{ certificate: string; serial: string; principals: string[]; valid: string; raw: SignResponse }> {
+  const endpoint = `${opts.baseUrl}/api/ssh/service/sign`;
+  const reqBody: Record<string, unknown> = {
+    publicKey: opts.publicKeyLine.trim(),
+  };
+  const principals = opts.principals ?? opts.cfg.defaultPrincipals;
+  if (principals && principals.length > 0) {
+    reqBody.principals = principals;
+  }
+  const ttl = opts.ttlSeconds ?? opts.cfg.defaultTtlSeconds ?? 600;
+  reqBody.ttlSeconds = ttl;
+  if (opts.runLabel) {
+    reqBody.runLabel = opts.runLabel;
+  }
+
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (opts.cfg.authType === "private_key_jwt") {
+    reqBody.clientAssertion = await buildClientAssertion(opts.cfg, endpoint, opts.publicKeyLine);
+  } else {
+    headers.Authorization = `Bearer ${opts.cfg.bearerToken}`;
+  }
+
+  const signRes = await fetch(endpoint, {
+    method: "POST",
+    redirect: "error",
+    headers,
+    body: JSON.stringify(reqBody),
+  });
+  const signText = await signRes.text();
+  const signJson = parseJsonSafe<SignResponse>(signText);
+  if (!signRes.ok || !signJson?.certificate) {
+    const detail = signJson?.error ?? `HTTP ${signRes.status}`;
+    throw new Error(`Service certificate signing failed: ${detail}`);
+  }
+  return {
+    certificate: signJson.certificate,
+    serial: String(signJson.serial ?? "unknown"),
+    principals: Array.isArray(signJson.principals) ? signJson.principals : [],
+    valid: String(signJson.validBefore ?? signJson.valid_before ?? "unknown"),
+    raw: signJson,
+  };
+}
+
+function parseOptionalTtl(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const val = Number.parseInt(raw, 10);
+  if (!Number.isFinite(val) || String(val) !== raw.trim() || val <= 0) {
+    throw new Error(`Invalid --ttl value: ${raw} (must be a positive integer in seconds)`);
+  }
+  return val;
+}
+
+function parseOptionalPrincipals(raw: string | undefined): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const parsed = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (parsed.length === 0) {
+    throw new Error("--principals must contain at least one non-empty principal.");
+  }
+  return parsed;
+}
+
+async function cmdServiceMint(flags: Record<string, string>): Promise<void> {
+  if (!flags.config) {
+    throw new Error("--config <path> is required");
+  }
+  const cfg = loadServiceConfig(flags.config);
+  const baseUrl = normalizeBaseUrl(flags.url ?? cfg.idpBaseUrl ?? DEFAULT_BASE_URL);
+  const keyPath = expandHome(flags.key ?? DEFAULT_KEY_PATH);
+  const certPath = certPathFor(keyPath);
+  const ttlSeconds = parseOptionalTtl(flags.ttl);
+  const principals = parseOptionalPrincipals(flags.principals);
+  const publicKeyLine = ensureEphemeralKeypair(keyPath);
+
+  const minted = await mintServiceCert({
+    cfg,
+    baseUrl,
+    publicKeyLine,
+    principals,
+    ttlSeconds,
+    runLabel: flags["run-label"],
+  });
+  writeCertAtomic(certPath, minted.certificate);
+  const inspected = inspectCert(certPath);
+  const serial = extractCertField(inspected, "Serial") ?? minted.serial;
+  const valid = extractCertField(inspected, "Valid") ?? minted.valid;
+  const certPrincipals = extractPrincipals(inspected);
+  console.log("SSH service certificate issued:");
+  console.log(`  Key:        ${keyPath}`);
+  console.log(`  Cert:       ${certPath}`);
+  console.log(`  Serial:     ${serial}`);
+  console.log(`  Principals: ${certPrincipals.length > 0 ? certPrincipals.join(", ") : "(none)"}`);
+  console.log(`  Valid:      ${valid}`);
+}
+
+function shredFileBestEffort(filePath: string): void {
+  try {
+    const st = statSync(filePath);
+    if (st.isFile() && st.size > 0 && st.size < 1024 * 1024) {
+      const fd = openSync(filePath, "r+");
+      try {
+        writeSync(fd, Buffer.alloc(st.size, 0), 0, st.size, 0);
+      } finally {
+        closeSync(fd);
+      }
+    }
+  } catch {
+    // Ignore errors during best-effort shred before unlink.
+  }
+}
+
+async function cmdRun(flags: Record<string, string>, rest: string[]): Promise<void> {
+  if (!flags.config) {
+    throw new Error("--config <path> is required");
+  }
+  if (rest.length === 0) {
+    throw new Error("A command is required after `--` (e.g., j7n-ssh run --config ... -- ansible-playbook ...)");
+  }
+  const cfg = loadServiceConfig(flags.config);
+  const baseUrl = normalizeBaseUrl(flags.url ?? cfg.idpBaseUrl ?? DEFAULT_BASE_URL);
+  const ttlSeconds = parseOptionalTtl(flags.ttl);
+  const principals = parseOptionalPrincipals(flags.principals);
+
+  const tmpBase = existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
+  const workDir = mkdtempSync(join(tmpBase, "j7n-ssh-"));
+  chmodSync(workDir, 0o700);
+  const keyPath = join(workDir, "id_ed25519");
+  const certPath = certPathFor(keyPath);
+
+  let exitCode = 1;
+  try {
+    execFileSync("ssh-keygen", ["-t", "ed25519", "-N", "", "-q", "-f", keyPath], {
+      stdio: ["ignore", "ignore", "inherit"],
+    });
+    chmodSync(keyPath, 0o600);
+    const publicKeyLine = readFileSync(`${keyPath}.pub`, "utf8").trim();
+    const minted = await mintServiceCert({
+      cfg,
+      baseUrl,
+      publicKeyLine,
+      principals,
+      ttlSeconds,
+      runLabel: flags["run-label"],
+    });
+    writeCertAtomic(certPath, minted.certificate);
+
+    const ansibleSshArgs = [
+      "-o ControlMaster=auto",
+      "-o ControlPersist=60s",
+      `-o ControlPath=${join(workDir, "cm-%C")}`,
+      "-o IdentitiesOnly=yes",
+      "-o PreferredAuthentications=publickey",
+      "-o BatchMode=yes",
+      `-o IdentityFile=${keyPath}`,
+      `-o CertificateFile=${certPath}`,
+    ].join(" ");
+
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      SSH_AUTH_SOCK: "",
+      ANSIBLE_SSH_ARGS: ansibleSshArgs,
+    };
+
+    const [cmd, ...cmdArgs] = rest;
+    exitCode = await new Promise<number>((resolveExit, rejectExit) => {
+      const child = spawn(cmd!, cmdArgs, {
+        stdio: "inherit",
+        env: childEnv,
+      });
+      const forwardSigint = () => child.kill("SIGINT");
+      const forwardSigterm = () => child.kill("SIGTERM");
+      process.on("SIGINT", forwardSigint);
+      process.on("SIGTERM", forwardSigterm);
+      const cleanupListeners = () => {
+        process.off("SIGINT", forwardSigint);
+        process.off("SIGTERM", forwardSigterm);
+      };
+      child.on("error", (err) => {
+        cleanupListeners();
+        rejectExit(err);
+      });
+      child.on("close", (code, signal) => {
+        cleanupListeners();
+        if (typeof code === "number") {
+          resolveExit(code);
+        } else if (signal) {
+          resolveExit(128);
+        } else {
+          resolveExit(1);
+        }
+      });
+    });
+  } finally {
+    shredFileBestEffort(keyPath);
+    rmSync(workDir, { recursive: true, force: true });
+  }
+  process.exitCode = exitCode;
+}
+
 function usage(): void {
   console.log(`Usage: j7n-ssh <command> [options]
 
 Commands:
-  login    Authorize via browser (RFC 8628) and mint a short-lived SSH user cert
-           Options:
-             --ttl <seconds>         Certificate lifetime (default: ${DEFAULT_TTL_SECONDS})
-             --key <path>            Ephemeral Ed25519 key path (default: ${DEFAULT_KEY_PATH})
-             --principals <a,b>      Requested SSH principals (comma-separated)
-             --no-agent              Do not run ssh-add after signing
-             --url <base-url>        IdP base URL (default: ${DEFAULT_BASE_URL})
-             --client-id <id>        OAuth client_id (default: ${DEFAULT_CLIENT_ID})
-  status   Inspect the current certificate with ssh-keygen -L
-           Options: --key <path>
-  logout   Unload ephemeral key from ssh-agent and remove <key>-cert.pub
-           Options: --key <path>
-  ca-pub   Fetch and print the SSH User CA public key
-           Options: --url <base-url>
+  login        Authorize via browser (RFC 8628) and mint a short-lived SSH user cert
+               Options:
+                 --ttl <seconds>         Certificate lifetime (default: ${DEFAULT_TTL_SECONDS})
+                 --key <path>            Ephemeral Ed25519 key path (default: ${DEFAULT_KEY_PATH})
+                 --principals <a,b>      Requested SSH principals (comma-separated)
+                 --no-agent              Do not run ssh-add after signing
+                 --url <base-url>        IdP base URL (default: ${DEFAULT_BASE_URL})
+                 --client-id <id>        OAuth client_id (default: ${DEFAULT_CLIENT_ID})
+  service-mint Mint a short-lived SSH cert using a service principal config JSON
+               Options:
+                 --config <path>         Mode-0600 service principal config JSON
+                 --key <path>            Ed25519 key path (default: ${DEFAULT_KEY_PATH})
+                 --ttl <seconds>         Certificate lifetime (clamped to server policy)
+                 --principals <a,b>      Requested SSH principals (subset of allowed)
+                 --run-label <label>     Audit label recorded in cert key_id
+                 --url <base-url>        Override IdP base URL from config
+  run          Generate an ephemeral RAM keypair, mint a cert, run command via ANSIBLE_SSH_ARGS, then shred
+               Options:
+                 --config <path>         Mode-0600 service principal config JSON
+                 --ttl <seconds>         Certificate lifetime
+                 --principals <a,b>      Requested SSH principals (subset of allowed)
+                 --run-label <label>     Audit label recorded in cert key_id
+                 -- <command...>         Command to execute (e.g. ansible-playbook ...)
+  status       Inspect the current certificate with ssh-keygen -L
+               Options: --key <path>
+  logout       Unload ephemeral key from ssh-agent and remove <key>-cert.pub
+               Options: --key <path>
+  ca-pub       Fetch and print the SSH User CA public key
+               Options: --url <base-url>
 `);
 }
 
 async function main(): Promise<void> {
-  const { command, flags } = parseArgs(process.argv.slice(2));
+  const { command, flags, rest } = parseArgs(process.argv.slice(2));
   if (!command || command === "help" || flags.help === "true") {
     usage();
     return;
@@ -490,6 +798,12 @@ async function main(): Promise<void> {
   switch (command) {
     case "login":
       await cmdLogin(flags);
+      break;
+    case "service-mint":
+      await cmdServiceMint(flags);
+      break;
+    case "run":
+      await cmdRun(flags, rest);
       break;
     case "status":
       cmdStatus(flags);

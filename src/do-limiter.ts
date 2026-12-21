@@ -228,6 +228,29 @@ export class AuthCoordinator extends DurableObject<Env> {
     return this.consumeKvItem("auth_code", codeHash);
   }
 
+  async recordUniqueNonce(kind: string, key: string, ttlMs: number): Promise<boolean> {
+    const now = Date.now();
+    this.pruneExpired(now);
+    const sql = this.ctx.storage.sql;
+    const existing = sql
+      .exec<KvItemRow>(
+        "SELECT payload_json, expires_at FROM kv_items WHERE kind = ? AND key = ?",
+        kind,
+        key,
+      )
+      .toArray()[0];
+    if (existing && existing.expires_at > now) {
+      return false;
+    }
+    sql.exec(
+      "INSERT OR REPLACE INTO kv_items (kind, key, payload_json, expires_at) VALUES (?, ?, '1', ?)",
+      kind,
+      key,
+      now + ttlMs,
+    );
+    return true;
+  }
+
   private consumeKvItem(kind: string, key: string): string | null {
     const now = Date.now();
     const sql = this.ctx.storage.sql;

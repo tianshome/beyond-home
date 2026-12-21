@@ -10,11 +10,14 @@ import type {
   OidcClientRow,
   OneTimeCodeRow,
   OneTimeCodeWithSessionRow,
+  PasswordResetTokenRow,
+  PasswordResetTokenWithUserRow,
   RecoveryCodeRow,
   SessionRow,
   SshAgentDetailRow,
   SshAgentRow,
   SshCertAuditRow,
+  SshServicePrincipalDetailRow,
   UserRow,
   WebAuthnCredentialRow,
 } from "./types.ts";
@@ -516,6 +519,176 @@ export async function markInviteTokenUsed(
   return res.meta.changes > 0;
 }
 
+export async function createPasswordResetToken(
+  db: D1DatabaseLike,
+  opts: {
+    tokenHash: string;
+    userId: string;
+    createdBy: string;
+    createdByIp: string | null;
+    expiresAt: number;
+  },
+): Promise<{ id: string; createdAt: string }> {
+  const id = randomId();
+  const createdAt = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO password_reset_tokens (
+         id, token_hash, user_id, created_by, created_by_ip, expires_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(id, opts.tokenHash, opts.userId, opts.createdBy, opts.createdByIp, opts.expiresAt, createdAt)
+    .run();
+  return { id, createdAt };
+}
+
+export async function findValidPasswordResetToken(
+  db: D1DatabaseLike,
+  tokenHash: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): Promise<PasswordResetTokenRow | null> {
+  return db
+    .prepare(
+      `SELECT * FROM password_reset_tokens
+       WHERE token_hash = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?
+       LIMIT 1`,
+    )
+    .bind(tokenHash, nowSeconds)
+    .first<PasswordResetTokenRow>();
+}
+
+export async function findPasswordResetTokenById(
+  db: D1DatabaseLike,
+  id: string,
+): Promise<PasswordResetTokenRow | null> {
+  return db
+    .prepare("SELECT * FROM password_reset_tokens WHERE id = ? LIMIT 1")
+    .bind(id)
+    .first<PasswordResetTokenRow>();
+}
+
+export async function consumePasswordResetToken(
+  db: D1DatabaseLike,
+  opts: {
+    id: string;
+    ipAddress: string | null;
+    nowSeconds: number;
+  },
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `UPDATE password_reset_tokens
+       SET used_at = ?, used_by_ip = ?
+       WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
+    )
+    .bind(new Date().toISOString(), opts.ipAddress, opts.id, opts.nowSeconds)
+    .run();
+  return res.meta.changes === 1;
+}
+
+export async function revokeOtherPasswordResetTokens(
+  db: D1DatabaseLike,
+  userId: string,
+  excludeId: string,
+): Promise<number> {
+  const res = await db
+    .prepare(
+      `UPDATE password_reset_tokens
+       SET revoked_at = COALESCE(revoked_at, ?)
+       WHERE user_id = ? AND id != ? AND used_at IS NULL AND revoked_at IS NULL`,
+    )
+    .bind(new Date().toISOString(), userId, excludeId)
+    .run();
+  return res.meta.changes;
+}
+
+export async function revokeAllPendingPasswordResetTokens(
+  db: D1DatabaseLike,
+  userId: string,
+): Promise<number> {
+  const res = await db
+    .prepare(
+      `UPDATE password_reset_tokens
+       SET revoked_at = COALESCE(revoked_at, ?)
+       WHERE user_id = ? AND used_at IS NULL AND revoked_at IS NULL`,
+    )
+    .bind(new Date().toISOString(), userId)
+    .run();
+  return res.meta.changes;
+}
+
+export async function revokePasswordResetTokenById(
+  db: D1DatabaseLike,
+  id: string,
+): Promise<{
+  status: "revoked" | "already_revoked" | "already_used" | "not_found";
+  row?: PasswordResetTokenRow;
+  revokedAt?: string;
+}> {
+  const row = await findPasswordResetTokenById(db, id);
+  if (!row) {
+    return { status: "not_found" };
+  }
+  if (row.used_at) {
+    return { status: "already_used", row };
+  }
+  if (row.revoked_at) {
+    return { status: "already_revoked", row, revokedAt: row.revoked_at };
+  }
+  const nowIso = new Date().toISOString();
+  const res = await db
+    .prepare(
+      `UPDATE password_reset_tokens
+       SET revoked_at = ?
+       WHERE id = ? AND used_at IS NULL AND revoked_at IS NULL`,
+    )
+    .bind(nowIso, row.id)
+    .run();
+  if (res.meta.changes === 1) {
+    return { status: "revoked", row, revokedAt: nowIso };
+  }
+  const latest = await findPasswordResetTokenById(db, id);
+  if (!latest) {
+    return { status: "not_found" };
+  }
+  if (latest.used_at) {
+    return { status: "already_used", row: latest };
+  }
+  return { status: "already_revoked", row: latest, revokedAt: latest.revoked_at ?? undefined };
+}
+
+export async function listPasswordResetTokensAdmin(
+  db: D1DatabaseLike,
+  opts: { userId?: string; limit?: number } = {},
+): Promise<PasswordResetTokenWithUserRow[]> {
+  const boundedLimit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+  if (opts.userId) {
+    const res = await db
+      .prepare(
+        `SELECT prt.*, u.email AS user_email
+         FROM password_reset_tokens prt
+         INNER JOIN users u ON u.id = prt.user_id
+         WHERE prt.user_id = ?
+         ORDER BY prt.created_at DESC
+         LIMIT ?`,
+      )
+      .bind(opts.userId, boundedLimit)
+      .all<PasswordResetTokenWithUserRow>();
+    return res.results;
+  }
+  const res = await db
+    .prepare(
+      `SELECT prt.*, u.email AS user_email
+       FROM password_reset_tokens prt
+       INNER JOIN users u ON u.id = prt.user_id
+       ORDER BY prt.created_at DESC
+       LIMIT ?`,
+    )
+    .bind(boundedLimit)
+    .all<PasswordResetTokenWithUserRow>();
+  return res.results;
+}
+
 export async function updateTotpLastStepIfGreater(
   db: D1DatabaseLike,
   userId: string,
@@ -769,6 +942,7 @@ export async function allocateSshCertAuditRow(
     pubkeyFingerprint: string;
     amr: string[];
     issuedVia: string;
+    servicePrincipalId?: string | null;
     ipAddress: string | null;
     validAfter: number;
     validBefore: number;
@@ -776,8 +950,8 @@ export async function allocateSshCertAuditRow(
 ): Promise<number> {
   const row = await db
     .prepare(
-      `INSERT INTO ssh_cert_audit (user_id, key_id, principals_json, pubkey_fingerprint, amr_json, issued_via, ip_address, valid_after, valid_before, created_at)
-       VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO ssh_cert_audit (user_id, key_id, principals_json, pubkey_fingerprint, amr_json, issued_via, service_principal_id, ip_address, valid_after, valid_before, created_at)
+       VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
        RETURNING serial`,
     )
     .bind(
@@ -786,6 +960,7 @@ export async function allocateSshCertAuditRow(
       opts.pubkeyFingerprint,
       JSON.stringify(opts.amr),
       opts.issuedVia,
+      opts.servicePrincipalId ?? null,
       opts.ipAddress,
       opts.validAfter,
       opts.validBefore,
@@ -1143,4 +1318,186 @@ export async function revokeUserSshAgent(
     .bind(nowIso, nowIso, opts.id, opts.ownerUserId)
     .run();
   return res.meta.changes === 1;
+}
+
+export async function createSshServicePrincipal(
+  db: D1DatabaseLike,
+  opts: {
+    id: string;
+    name: string;
+    ownerUserId: string;
+    authType: "private_key_jwt" | "bearer_token";
+    publicJwkJson: string | null;
+    tokenHash: string | null;
+    tokenPrefix: string | null;
+    allowedPrincipals: string[];
+    maxTtlSeconds: number;
+    allowedCallerCidrs: string[];
+    certSourceAddress: string | null;
+    allowPty: boolean;
+    allowPortForwarding: boolean;
+    allowAgentForwarding: boolean;
+    allowUserRc: boolean;
+  },
+): Promise<{ createdAt: string }> {
+  const nowIso = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO ssh_service_principals (
+         id, name, owner_user_id, auth_type, public_jwk_json, token_hash, token_prefix,
+         allowed_principals_json, max_ttl_seconds, allowed_caller_cidrs_json, cert_source_address,
+         allow_pty, allow_port_forwarding, allow_agent_forwarding, allow_user_rc,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      opts.id,
+      opts.name,
+      opts.ownerUserId,
+      opts.authType,
+      opts.publicJwkJson,
+      opts.tokenHash,
+      opts.tokenPrefix,
+      JSON.stringify(opts.allowedPrincipals),
+      opts.maxTtlSeconds,
+      JSON.stringify(opts.allowedCallerCidrs),
+      opts.certSourceAddress,
+      opts.allowPty ? 1 : 0,
+      opts.allowPortForwarding ? 1 : 0,
+      opts.allowAgentForwarding ? 1 : 0,
+      opts.allowUserRc ? 1 : 0,
+      nowIso,
+      nowIso,
+    )
+    .run();
+  return { createdAt: nowIso };
+}
+
+export async function findSshServicePrincipalById(
+  db: D1DatabaseLike,
+  id: string,
+): Promise<SshServicePrincipalDetailRow | null> {
+  return db
+    .prepare(
+      `SELECT sp.*,
+              u.email AS owner_email,
+              u.display_name AS owner_display_name,
+              u.status AS owner_status
+       FROM ssh_service_principals sp
+       INNER JOIN users u ON u.id = sp.owner_user_id
+       WHERE sp.id = ?
+       LIMIT 1`,
+    )
+    .bind(id)
+    .first<SshServicePrincipalDetailRow>();
+}
+
+export async function findSshServicePrincipalByName(
+  db: D1DatabaseLike,
+  name: string,
+): Promise<SshServicePrincipalDetailRow | null> {
+  return db
+    .prepare(
+      `SELECT sp.*,
+              u.email AS owner_email,
+              u.display_name AS owner_display_name,
+              u.status AS owner_status
+       FROM ssh_service_principals sp
+       INNER JOIN users u ON u.id = sp.owner_user_id
+       WHERE sp.name = ?
+       LIMIT 1`,
+    )
+    .bind(name)
+    .first<SshServicePrincipalDetailRow>();
+}
+
+export async function findActiveSshServicePrincipalByTokenHash(
+  db: D1DatabaseLike,
+  tokenHash: string,
+): Promise<SshServicePrincipalDetailRow | null> {
+  return db
+    .prepare(
+      `SELECT sp.*,
+              u.email AS owner_email,
+              u.display_name AS owner_display_name,
+              u.status AS owner_status
+       FROM ssh_service_principals sp
+       INNER JOIN users u ON u.id = sp.owner_user_id
+       WHERE sp.token_hash = ? AND sp.auth_type = 'bearer_token' AND sp.revoked_at IS NULL AND u.status = 'active'
+       LIMIT 1`,
+    )
+    .bind(tokenHash)
+    .first<SshServicePrincipalDetailRow>();
+}
+
+export async function listSshServicePrincipals(
+  db: D1DatabaseLike,
+  opts: { ownerUserId?: string } = {},
+): Promise<SshServicePrincipalDetailRow[]> {
+  if (opts.ownerUserId) {
+    const res = await db
+      .prepare(
+        `SELECT sp.*,
+                u.email AS owner_email,
+                u.display_name AS owner_display_name,
+                u.status AS owner_status
+         FROM ssh_service_principals sp
+         INNER JOIN users u ON u.id = sp.owner_user_id
+         WHERE sp.owner_user_id = ?
+         ORDER BY sp.created_at DESC`,
+      )
+      .bind(opts.ownerUserId)
+      .all<SshServicePrincipalDetailRow>();
+    return res.results;
+  }
+  const res = await db
+    .prepare(
+      `SELECT sp.*,
+              u.email AS owner_email,
+              u.display_name AS owner_display_name,
+              u.status AS owner_status
+       FROM ssh_service_principals sp
+       INNER JOIN users u ON u.id = sp.owner_user_id
+       ORDER BY sp.created_at DESC`,
+    )
+    .all<SshServicePrincipalDetailRow>();
+  return res.results;
+}
+
+export async function revokeSshServicePrincipal(
+  db: D1DatabaseLike,
+  opts: { id: string; ownerUserId?: string },
+): Promise<boolean> {
+  const nowIso = new Date().toISOString();
+  if (opts.ownerUserId) {
+    const res = await db
+      .prepare(
+        `UPDATE ssh_service_principals
+         SET revoked_at = ?, updated_at = ?
+         WHERE id = ? AND owner_user_id = ? AND revoked_at IS NULL`,
+      )
+      .bind(nowIso, nowIso, opts.id, opts.ownerUserId)
+      .run();
+    return res.meta.changes === 1;
+  }
+  const res = await db
+    .prepare(
+      `UPDATE ssh_service_principals
+       SET revoked_at = ?, updated_at = ?
+       WHERE id = ? AND revoked_at IS NULL`,
+    )
+    .bind(nowIso, nowIso, opts.id)
+    .run();
+  return res.meta.changes === 1;
+}
+
+export async function touchSshServicePrincipalLastUsed(
+  db: D1DatabaseLike,
+  id: string,
+  ipAddress: string | null,
+): Promise<void> {
+  await db
+    .prepare("UPDATE ssh_service_principals SET last_used_at = ?, last_used_ip = ? WHERE id = ?")
+    .bind(new Date().toISOString(), ipAddress ? ipAddress.slice(0, 64) : null, id)
+    .run();
 }

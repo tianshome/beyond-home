@@ -12,5 +12,7 @@ infra/local.config.json
 infra/j7n_user_ca.pub
 infra/pre-rollout-snapshot.json
 infra/pre-ssh-tunnels-snapshot.json
+infra/pre-ssh-2222-tunnels-snapshot.json
+infra/update-ssh-tunnels-2222.mjs
 docs/ssh-examples/routers_ssh_config
 *.log

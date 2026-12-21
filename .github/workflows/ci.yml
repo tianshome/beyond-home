@@ -26,8 +26,10 @@ jobs:
           go-version: "1.25.x"
           cache-dependency-path: agent/go.sum
 
-      - name: Lint installer script
-        run: bash -n scripts/install.sh
+      - name: Lint shell scripts
+        run: |
+          bash -n scripts/install.sh
+          bash -n scripts/sso-admin
 
       - name: Typecheck and test Worker
         run: |
